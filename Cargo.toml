@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/jpouderoux/smk-editor"
 description = "Track and battle arena editor for Super Mario Kart and Super Mario Kart Deluxe"
 
 [lib]
@@ -27,6 +28,9 @@ gilrs = "0.11.2"
 
 [target.'cfg(windows)'.dependencies]
 libmimalloc-sys = { version = "0.1", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.dev]
 opt-level = 2

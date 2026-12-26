@@ -1,6 +1,6 @@
 //! Commands for scripts and tests: the interface is not opened.
 use smk_core::arena::Arena;
-use smk_core::gallery;
+use smk_core::{battle, gallery};
 use smk_core::rom::{Contents, Rom, ips};
 use smk_core::theme;
 
@@ -9,7 +9,10 @@ smk-editor render ROM TRACK OUT.png  picture of a track (number, or 'arena')
 smk-editor koopa-island ROM OUT      add Koopa Island to a Deluxe ROM (OUT: .sfc or .ips)
 smk-editor import ROM TRACK MAP.mkt OUT   replace the map of a track (OUT: .sfc or .ips)
 smk-editor background ROM TRACK THEME OUT change its background (THEME: 0, 1, 2...)
-smk-editor new-tracks ROM OUT        add the ready-made tracks, two cups (OUT: .sfc or .ips)";
+smk-editor new-tracks ROM OUT        add the ready-made tracks, two cups (OUT: .sfc or .ips)
+smk-editor new-arenas ROM OUT        add the ready-made battle arenas (OUT: .sfc or .ips)
+smk-editor desktop-entry             Linux: add the program and its icon to the applications menu
+smk-editor --version";
 
 pub fn load(path: &std::path::Path) -> Result<Rom, String> {
     Rom::parse(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -28,12 +31,19 @@ pub fn run(args: &[String]) -> Option<Result<(), String>> {
             println!("{USAGE}");
             Some(Ok(()))
         }
+        ["-V" | "--version"] => {
+            println!("SMK Editor {}", env!("CARGO_PKG_VERSION"));
+            Some(Ok(()))
+        }
+        #[cfg(target_os = "linux")]
+        ["desktop-entry"] => Some(crate::desktop::install()),
         ["render", rom, track, out] => Some(render(rom, track, out)),
         ["koopa-island", rom, out] => Some(koopa_island(rom, out)),
         ["import", rom, track, map, out] => Some(import(rom, track, map, out)),
         ["background", rom, track, theme, out] => Some(set_background(rom, track, theme, out)),
         ["new-tracks", rom, out] => Some(new_tracks(rom, out)),
-        ["new-tracks" | "background" | "import" | "render" | "koopa-island", ..] => Some(Err(USAGE.into())),
+        ["new-arenas", rom, out] => Some(new_arenas(rom, out)),
+        ["new-tracks" | "new-arenas" | "background" | "import" | "render" | "koopa-island", ..] => Some(Err(USAGE.into())),
         _ => None,
     }
 }
@@ -79,14 +89,28 @@ fn koopa_island(path: &str, out: &str) -> Result<(), String> {
 
 fn new_tracks(path: &str, out: &str) -> Result<(), String> {
     let rom = load(path.as_ref())?;
-    if !rom.extras.is_empty() {
+    if rom.extras.iter().any(|e| !rom.is_battle(e.base)) || !rom.landscapes.is_empty() {
         return Err("This ROM already has added tracks: use the editor.".into());
     }
-    let (extras, landscapes) = gallery::all(&rom)?;
+    let (mut extras, landscapes) = gallery::all(&rom)?;
+    extras.extend(rom.extras.iter().cloned());
     let arena = rom.arena()?;
     let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, landscapes: &landscapes })?;
     save(path.as_ref(), &rom, new, out.as_ref())?;
     println!("{}", gallery::where_to_play(rom.kind));
+    Ok(())
+}
+
+fn new_arenas(path: &str, out: &str) -> Result<(), String> {
+    let rom = load(path.as_ref())?;
+    if rom.extras.iter().any(|e| rom.is_battle(e.base)) {
+        return Err("This ROM already has added arenas: use the editor.".into());
+    }
+    let (extras, landscapes) = battle::all(&rom)?;
+    let arena = rom.arena()?;
+    let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, landscapes: &landscapes })?;
+    save(path.as_ref(), &rom, new, out.as_ref())?;
+    println!("{}", gallery::where_to_battle(rom.kind));
     Ok(())
 }
 

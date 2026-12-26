@@ -67,7 +67,7 @@ pub fn assemble(source: &str, origin: u32, names: &[(&str, u32)]) -> Code {
             let mut v = word.get(2).map_or(0, |w| number(w));
             let size = match mode {
                 "" | "a" => 0,
-                "i1" | "i8" | "d" | "dl" | "dX" | "ly" | "sr" | "r" => 1,
+                "i1" | "i8" | "d" | "dl" | "dX" | "dY" | "ly" | "sr" | "r" => 1,
                 "al" | "alX" => 3,
                 _ => 2,
             };

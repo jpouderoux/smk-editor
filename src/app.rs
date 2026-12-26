@@ -14,8 +14,9 @@ use crate::cli;
 use crate::ui::{self as look, ACCENT, BAD, CARD, GOOD, LINE, MUTED, ON_ACCENT, PANEL, RAISED, TEXT, WARN};
 use egui::{Align, Align2, Color32, ColorImage, FontId, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
-use smk_core::arena::{self, Arena, GATES_MAX, Gate, NAME_MAX, SHINE, ZONES_MAX, Zone};
+use smk_core::arena::{self, Arena, Gate, NAME_MAX, SHINE, ZONES_MAX, Zone};
 use smk_core::background::{self, Sky};
+use smk_core::battle;
 use smk_core::borders::{Borders, Lessons};
 use smk_core::coast::{self, Coast};
 use smk_core::doc::{Doc, History, Stamp, Symmetry, span};
@@ -75,7 +76,7 @@ impl Tool {
     /// The additional arena has its own rescue zones, and the starts of Battle Map 2.
     fn is_for(self, id: Id) -> bool {
         match self {
-            Tool::Gates | Tool::Zones => id == Id::Arena,
+            Tool::Zones => id == Id::Arena,
             Tool::Road | Tool::Path | Tool::Starts => id != Id::Arena,
             _ => true,
         }
@@ -104,10 +105,12 @@ enum Ask {
     Quit,
     RemoveArena,
     AddTrack,
+    AddArena,
     RemoveTrack(Id),
     RemoveSky(u8),
     /// No emulator core was found.
     Emulator,
+    About,
 }
 
 struct Skin {
@@ -258,17 +261,17 @@ impl Project {
         let doc = &self.docs[&id];
         let Ok(th) = theme::load(&self.rom, doc.now.level.theme, doc.now.level.background) else { return vec![] };
         let level = &doc.now.level;
-        let mut out = if id == Id::Arena { arena::check(&doc.now, &self.arena_starts(), &self.rom, &th) } else { level::check(level, &self.rom, &th) };
+        let mut out = if id == Id::Arena { arena::check(&doc.now, &self.arena_starts(), &self.rom, &th) } else if self.is_added_arena(id) { battle::check(level, &doc.now.gates, &self.rom, &th) } else { level::check(level, &self.rom, &th) };
         if smk_core::background::clash(&self.rom, level.theme, level.background).unwrap_or(false) {
             out.push(Issue::warning("The ground needs some colours of this background: it will not look quite the same in the game. Test the track to see it.", None));
         }
         if let Some(e) = doc.now.extra {
             out.extend(extra::check_name(&doc.now.name).err().map(|e| Issue::error(capital(&e), None)));
-            if self.added().iter().any(|i| *i != id && self.info(*i).is_some_and(|o| o.slot == e.slot)) {
+            if self.added().iter().any(|i| *i != id && self.is_race(*i) == self.is_race(id) && self.info(*i).is_some_and(|o| o.slot == e.slot)) {
                 out.push(Issue::error("Another added track has the same place in the menus", None));
             }
         }
-        let Some(n) = self.base(id) else { return out };
+        let Some(n) = self.base(id).filter(|_| !self.is_added_arena(id)) else { return out };
         out.extend(route::check(level, &th));
         let fall = |map: &[u8]| map.iter().position(|&t| theme::is_fall(th.surface[t as usize]));
         if let (Some(i), Ok(old)) = (fall(&doc.now.level.map), self.rom.track(n))
@@ -321,7 +324,7 @@ impl Project {
         let tracks: Vec<_> = docs.iter().filter_map(|(id, d)| if let Id::Track(n) = id { Some((*n, &d.level)) } else { None }).collect();
         let extras: Vec<Extra> = docs.values().filter_map(|d| {
             let e = d.extra?;
-            Some(Extra { name: d.name.clone(), slot: e.slot, base: e.base, obstacles: e.obstacles, level: d.level.clone() })
+            Some(Extra { name: d.name.clone(), slot: e.slot, base: e.base, obstacles: e.obstacles, level: d.level.clone(), gates: d.gates.clone() })
         }).collect();
         let skies: Vec<_> = self.skies.iter().filter(|s| background::custom_index(*s.0).is_none()).map(|(t, s)| (*t, &s.now)).collect();
         self.rom.build(Contents { tracks: &tracks, arena: docs.get(&Id::Arena), skies: &skies, extras: &extras, landscapes: &landscapes })
@@ -340,6 +343,8 @@ enum Done {
     Road(Box<Level>, Vec<(i32, i32)>),
     /// Ready-made tracks
     Models(Vec<(usize, Level)>),
+    /// Arenas, with the number of their landscape in the gallery
+    Arenas(Vec<(Extra, Option<usize>)>),
 }
 
 pub struct App {
@@ -501,7 +506,13 @@ impl App {
 
     /// Roads are only drawn for races.
     fn can_use(&self, t: Tool) -> bool {
-        t.is_for(self.current) && (t != Tool::Road || self.project.as_ref().is_some_and(|p| p.is_race(self.current)))
+        let Some(p) = &self.project else { return false };
+        t.is_for(self.current)
+            && match t {
+                Tool::Road => p.is_race(self.current),
+                Tool::Gates => p.has_gates(self.current),
+                _ => true,
+            }
     }
 
     /// The pictures of the current theme and background, which an edit may have changed.
@@ -647,6 +658,7 @@ impl App {
         self.toast = None;
         let done = match result {
             Ok(Done::Models(list)) => return self.models_done(list, ctx),
+            Ok(Done::Arenas(list)) => return self.arenas_done(list, ctx),
             Ok(d) => d,
             Err(e) => {
                 self.error = Some(e);
@@ -689,7 +701,7 @@ impl App {
                 self.status = "Track drawn. Press F5 to drive on it.".into();
                 self.error = by_hand(&failed, "Move the road a little and draw it again, or finish them by hand.");
             }
-            Done::Models(_) => {}
+            Done::Models(_) | Done::Arenas(_) => {}
         }
     }
 
@@ -796,10 +808,13 @@ impl App {
         egui::TopBottomPanel::top("top").frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.set_height(32.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                let name = ui.painter().layout_no_wrap("SMK Editor".into(), look::title_font(20.0), Color32::WHITE);
+                let (r, b) = ui.allocate_exact_size(vec2(38.0 + name.size().x, 30.0), Sense::click());
                 look::logo(ui.painter(), r.min, 30.0);
-                if self.project.is_none() {
-                    ui.label(RichText::new("SMK Editor").font(look::title_font(21.0)).color(Color32::WHITE));
+                ui.painter().galley(pos2(r.left() + 38.0, r.center().y - name.size().y / 2.0), name, TEXT);
+                b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "About SMK Editor"));
+                if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About SMK Editor").clicked() {
+                    self.ask = Some(Ask::About);
                 }
                 self.file_menu(ui, ctx);
                 if self.project.is_none() {
@@ -909,6 +924,9 @@ impl App {
                 self.save_view(true);
             }
             ui.separator();
+            if item(ui, true, icon::INFO, "About SMK Editor", "") {
+                self.ask = Some(Ask::About);
+            }
             if item(ui, true, icon::SIGN_OUT, "Quit", "") {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -939,14 +957,21 @@ impl App {
             let find = self.search.trim().to_lowercase();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let added: Vec<(Id, String)> = p.added().into_iter().map(|i| (i, p.title(i))).filter(|t| find.is_empty() || t.1.to_lowercase().contains(&find)).collect();
-                if find.is_empty() || !added.is_empty() {
-                    if !added.is_empty() {
+                let (races, arenas): (Vec<_>, Vec<_>) = added.iter().cloned().partition(|t| p.is_race(t.0));
+                for (title, list, what, help, ask) in [
+                    ("Added tracks", races, "Add a track", "One more track in the game, in its own cups. The others stay as they are.", Ask::AddTrack),
+                    ("Added arenas", arenas, "Add an arena", "One more arena in the battle menu, on its own pages. The others stay as they are.", Ask::AddArena),
+                ] {
+                    if !find.is_empty() && list.is_empty() {
+                        continue;
+                    }
+                    if !list.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Added tracks").font(look::title_font(15.5)).color(Color32::WHITE));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(added.len().to_string()).size(12.0).color(MUTED)));
+                            ui.label(RichText::new(title).font(look::title_font(15.5)).color(Color32::WHITE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(list.len().to_string()).size(12.0).color(MUTED)));
                         });
                     }
-                    for pair in added.chunks(2) {
+                    for pair in list.chunks(2) {
                         ui.horizontal(|ui| {
                             for (id, name) in pair {
                                 if track_card(ui, p, *id, name, current) {
@@ -956,9 +981,9 @@ impl App {
                         });
                     }
                     if find.is_empty() {
-                        let b = look::wide(ui, self.job.is_none(), look::primary(icon::PLUS, "Add a track"));
-                        if look::tip(b, "Add a track", "", "One more track in the game, in its own cups. The others stay as they are.").clicked() {
-                            self.ask = Some(Ask::AddTrack);
+                        let b = look::wide(ui, self.job.is_none(), look::primary(icon::PLUS, what));
+                        if look::tip(b, what, "", help).clicked() {
+                            self.ask = Some(ask);
                         }
                     }
                     ui.add_space(4.0);
@@ -974,7 +999,7 @@ impl App {
                             egui::Image::new((t, pic.size())).corner_radius(8).paint_at(ui, pic);
                         }
                         ui.painter().text(rect.min + vec2(80.0, 16.0), Align2::LEFT_TOP, &name, look::title_font(16.0), Color32::WHITE);
-                        ui.painter().text(rect.min + vec2(80.0, 40.0), Align2::LEFT_TOP, "Your arena", FontId::proportional(12.0), MUTED);
+                        ui.painter().text(rect.min + vec2(80.0, 40.0), Align2::LEFT_TOP, "On the first page of the menu", FontId::proportional(12.0), MUTED);
                         if modified {
                             ui.painter().circle_filled(rect.right_top() + vec2(-14.0, 14.0), 4.0, ACCENT);
                         }
@@ -986,15 +1011,6 @@ impl App {
                         let b = look::icon_button(&mut child, icon::TRASH, "Remove the arena", false, true, 26.0);
                         if look::tip(b, "Remove the arena", "", "The battle menu goes back to its original entries.").clicked() {
                             self.ask = Some(Ask::RemoveArena);
-                        }
-                    } else {
-                        let on = p.arena_error.is_none();
-                        let b = look::wide(ui, on, look::primary(icon::PLUS, "Add an arena"));
-                        let b = b.on_disabled_hover_text(p.arena_error.as_deref().unwrap_or(""));
-                        if look::tip(b, "Add an arena", "", "An eleventh entry in the battle menu. It starts as Koopa Island, change it as you like.").clicked() {
-                            p.docs.insert(Id::Arena, Doc::arena(Arena::koopa_island(), false));
-                            p.thumbs.remove(&Id::Arena);
-                            next = Some(Id::Arena);
                         }
                     }
                     ui.add_space(4.0);
@@ -1051,7 +1067,10 @@ impl App {
         egui::SidePanel::right("tools").exact_width(336.0).resizable(false).show_separator_line(false).frame(frame).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
+                let battle = self.project.as_ref().is_some_and(|p| !p.is_race(self.current));
                 match self.tool {
+                    Tool::Path if battle => look::card(ui, icon::LIFEBUOY, "Rescues", |ui| self.path_options(ui)),
+                    Tool::Starts if battle => look::card(ui, icon::FLAG_CHECKERED, "Starts", |ui| self.start_options(ui)),
                     Tool::Objects => look::card(ui, icon::SHAPES, "Objects", |ui| self.object_options(ui)),
                     Tool::Road => look::card(ui, icon::ROAD_HORIZON, "Road", |ui| self.road_options(ui, ctx)),
                     Tool::Path => look::card(ui, icon::PATH, "Computer karts", |ui| self.path_options(ui)),
@@ -1068,7 +1087,9 @@ impl App {
                     look::card(ui, icon::ISLAND, "Arena", |ui| self.arena_options(ui));
                 }
                 if matches!(self.current, Id::Added(_)) {
-                    look::card(ui, icon::FLAG_BANNER, "Added track", |ui| self.extra_options(ui));
+                    let race = self.project.as_ref().is_some_and(|p| p.is_race(self.current));
+                    let (sign, title) = if race { (icon::FLAG_BANNER, "Added track") } else { (icon::ISLAND, "Added arena") };
+                    look::card(ui, sign, title, |ui| self.extra_options(ui));
                 }
                 look::card(ui, icon::MOUNTAINS, "Background", |ui| self.background_options(ui));
                 self.issue_list(ui);
@@ -1243,9 +1264,10 @@ impl App {
                 }
             }
         });
-        let (set, picked) = (self.gate_set, self.picked);
+        let (set, picked, most) = (self.gate_set, self.picked, self.gates_max());
+        self.gates_button(ui);
         let Some(doc) = self.doc() else { return };
-        gauge(ui, doc.now.gates[set].len(), GATES_MAX);
+        gauge(ui, doc.now.gates[set].len(), most);
         let Some(g) = picked.and_then(|n| doc.now.gates[set].get(n).copied()) else {
             ui.label(RichText::new("At least 8 gates per set. The game picks a set, then its gates at random.\n\nClick on the map to add a gate, drag to move it, right click to delete it.").size(12.0).color(MUTED));
             return;
@@ -1719,12 +1741,13 @@ impl App {
             Tool::Gates => {
                 self.picked = self.gate_under(f);
                 let len = self.doc().map_or(0, |d| d.now.gates[set].len());
-                if self.picked.is_none() && len < GATES_MAX {
+                let most = self.gates_max();
+                if self.picked.is_none() && len < most {
                     let g = Gate { x: (f.x * 8.0) as u16, y: (f.y * 8.0) as u16, angle: 0 };
                     self.edit(|a| a.gates[set].push(g));
                     self.picked = Some(len);
                 } else if self.picked.is_none() {
-                    self.status = format!("No more than {GATES_MAX} gates per set.");
+                    self.status = format!("No more than {most} gates per set.");
                 }
                 self.picked.map_or(Drag::None, Drag::Gate)
             }
@@ -1864,9 +1887,11 @@ impl App {
             for (i, s) in p.arena_starts().into_iter().enumerate() {
                 dot(at(s.0 as f32 / 8.0, s.1 as f32 / 8.0), ["P1", "P2"][i], Color32::from_rgb(150, 230, 150));
             }
-            dot(at(SHINE.0 as f32, SHINE.1 as f32), "S", Color32::from_rgb(255, 230, 90));
         } else if self.current != Id::Arena && (self.show_starts || self.tool == Tool::Starts) {
             self.paint_starts(&g, &at);
+        }
+        if self.show_starts && p.has_gates(self.current) {
+            dot(at(SHINE.0 as f32, SHINE.1 as f32), "S", Color32::from_rgb(255, 230, 90));
         }
         if self.tool == Tool::Path {
             self.paint_path(&g, &at);
@@ -1963,6 +1988,50 @@ impl App {
         if m.inner == 0 && m.should_close() { 1 } else { m.inner }
     }
 
+    fn about(&mut self, ctx: &egui::Context) {
+        let m = egui::Modal::new(egui::Id::new("about")).frame(Frame::window(&ctx.style()).inner_margin(22)).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                look::logo(ui.painter(), r.min, 64.0);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("SMK Editor").font(look::title_font(25.0)).color(Color32::WHITE));
+                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(MUTED));
+                    ui.label(RichText::new("by Pixel / Edena").color(MUTED));
+                });
+            });
+            ui.add_space(8.0);
+            ui.label("Tracks, battle arenas and backgrounds of Super Mario Kart and Super Mario Kart Deluxe.");
+            ui.hyperlink_to(format!("{}  Source code and guide", icon::GITHUB_LOGO), env!("CARGO_PKG_REPOSITORY"));
+            ui.add_space(6.0);
+            let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
+            ui.label(small("Free software, GPL 3 or later, without any warranty."));
+            ui.label(small("Data formats learnt from Epic Edit. Icons: Phosphor. Fonts: Noto Sans, Barlow Semi Condensed. Emulator core, a separate program: snes9x2010."));
+            ui.label(small("Super Mario Kart belongs to Nintendo. This project is not affiliated with it."));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close = ui.add(look::primary(icon::CHECK, "Close")).clicked();
+                #[cfg(target_os = "linux")]
+                if !crate::desktop::is_installed() {
+                    let b = ui.button(format!("{}  Add to the applications menu", icon::SQUARES_FOUR));
+                    let help = "Three small files in your personal folder. The desktop then shows the icon of SMK Editor in its menu and in the taskbar.";
+                    if look::tip(b, "Add to the applications menu", "", help).clicked() {
+                        match crate::desktop::install() {
+                            Ok(()) => self.status = "Added to the applications menu: open SMK Editor again to see its icon in the taskbar".into(),
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                }
+                close
+            }).inner
+        });
+        if m.inner || m.should_close() {
+            self.ask = None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         // Result of a dialog: 0 nothing yet, 1 cancel, 2 go on
         let choice = |b: bool, n: i32| if b { n } else { 0 };
@@ -1988,15 +2057,19 @@ impl App {
             }
             return;
         }
-        if let Ask::AddTrack = ask {
-            self.add_dialog(ctx);
+        if let Ask::About = ask {
+            self.about(ctx);
+            return;
+        }
+        if matches!(ask, Ask::AddTrack | Ask::AddArena) {
+            if let Ask::AddTrack = ask { self.add_dialog(ctx) } else { self.arena_dialog(ctx) }
             return;
         }
         let (title, text, yes) = match ask {
             Ask::Open(_) => ("Open another ROM?", "Your last changes were not exported: they will be lost.", "Open anyway"),
             Ask::Quit => ("Quit?", "Your last changes were not exported: they will be lost.", "Quit anyway"),
-            Ask::Emulator | Ask::AddTrack => return,
-            Ask::RemoveTrack(_) => ("Delete this track?", "The added track leaves the menus of the game. This cannot be undone.", "Delete"),
+            Ask::Emulator | Ask::About | Ask::AddTrack | Ask::AddArena => return,
+            Ask::RemoveTrack(_) => ("Delete it?", "It leaves the menus of the game. This cannot be undone.", "Delete"),
             Ask::RemoveSky(_) => ("Delete this background?", "The tracks that show it go back to the background of their scenery.", "Delete"),
             Ask::RemoveArena => ("Remove the arena?", "The additional arena leaves the battle menu. This cannot be undone.", "Remove"),
         };
@@ -2004,7 +2077,7 @@ impl App {
         if done == 2 {
             self.ask = None;
             match ask {
-                Ask::Emulator | Ask::AddTrack => {}
+                Ask::Emulator | Ask::About | Ask::AddTrack | Ask::AddArena => {}
                 Ask::RemoveTrack(id) => self.remove_track(id, ctx),
                 Ask::RemoveSky(t) => self.remove_sky(t),
                 Ask::Open(path) => self.do_open(path, ctx),

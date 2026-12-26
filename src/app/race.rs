@@ -16,17 +16,18 @@ const START: Color32 = Color32::from_rgb(150, 230, 150);
 pub(super) enum Grab {
     /// New area, from this tile
     New((i32, i32)),
-    Target(usize),
-    /// Corner of an area: on the right, at the bottom
-    Corner(usize, bool, bool),
+    /// Dot of an area, and the pointer's distance to it
+    Target(usize, Vec2),
+    /// Corner of an area: on the right, at the bottom, and the pointer's distance to it
+    Corner(usize, bool, bool, Vec2),
     Area(usize, Area, Vec2),
     Grid(Starts, Option<Finish>, Vec2),
     /// Second column of the grid
-    Second,
-    Player(usize),
+    Second(i16, Vec2),
+    Player(usize, (i16, i16), Vec2),
     Line(Finish, Vec2),
-    /// End of the line: on the right
-    End(bool),
+    /// End of the line: on the right, and the pointer's distance to it
+    End(bool, Vec2),
 }
 
 fn cell(v: f32) -> i32 {
@@ -78,14 +79,16 @@ impl App {
                 let (x, y, w, h) = (2.0 * a.x as f32, 2.0 * a.y as f32, 2.0 * a.w as f32, 2.0 * a.h as f32);
                 let on_target = near(a.target.0 as f32, a.target.1 as f32);
                 for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
-                    if !on_target && near(if right { x + w } else { x }, if bottom { y + h } else { y }) {
-                        return Some(Grab::Corner(n, right, bottom));
+                    let (x, y) = (if right { x + w } else { x }, if bottom { y + h } else { y });
+                    if !on_target && near(x, y) {
+                        return Some(Grab::Corner(n, right, bottom, f - vec2(x, y)));
                     }
                 }
             }
             if let Some(n) = self.target_under(f) {
                 self.picked = Some(n);
-                return Some(Grab::Target(n));
+                let (x, y) = r.areas[n].target;
+                return Some(Grab::Target(n, f - vec2(x as f32, y as f32)));
             }
             // The selected area first, if another one covers it.
             let inside = picked.filter(|(_, a)| a.contains(cell(f.x), cell(f.y))).map(|p| p.0);
@@ -100,7 +103,7 @@ impl App {
             let (y, x) = (k.line as f32 / 8.0, 2.0 * k.x as f32);
             for (right, x) in [(false, x), (true, x + 2.0 * k.w as f32)] {
                 if near(x, y) {
-                    return Some(Grab::End(right));
+                    return Some(Grab::End(right, f - vec2(x, y)));
                 }
             }
             if kart.is_none() && (f.y - y).abs() < self.grip() && (x..x + 2.0 * k.w as f32).contains(&f.x) {
@@ -108,8 +111,8 @@ impl App {
             }
         }
         match r.starts {
-            Starts::Battle(_) => Some(Grab::Player(kart?)),
-            Starts::Race { .. } if kart? % 2 == 1 => Some(Grab::Second),
+            Starts::Battle(p) => kart.map(|n| Grab::Player(n, p[n], f)),
+            Starts::Race { side, .. } if kart? % 2 == 1 => Some(Grab::Second(side, f)),
             s => Some(Grab::Grid(s, r.finish, f)),
         }
     }
@@ -119,13 +122,15 @@ impl App {
         let Some(d) = self.doc() else { return };
         let mut r = d.now.level.route.clone();
         let tile = |v: f32| v.round().clamp(0.0, 127.0) as u8;
-        let px = |v: f32, step: f32| ((v * 8.0 / step).round() * step).clamp(0.0, 1020.0) as i16;
+        // Half tiles, in pixels
+        let half = |old: i16, by: f32| (old + (by * 2.0).round() as i16 * 4).clamp(0, 1020);
         // Whole tiles, in pixels
         let step = |from: Vec2| ((f - from).round()) * 8.0;
         match grab {
             Grab::New(_) => return,
-            Grab::Target(n) => r.areas[n].target = (tile(f.x), tile(f.y)),
-            Grab::Corner(n, right, bottom) => {
+            Grab::Target(n, off) => r.areas[n].target = (tile(f.x - off.x), tile(f.y - off.y)),
+            Grab::Corner(n, right, bottom, off) => {
+                let f = f - off;
                 let a = &mut r.areas[n];
                 let (x0, y0) = (a.x as i32, a.y as i32);
                 let (x1, y1) = (x0 + a.w as i32 - 1, y0 + a.h as i32 - 1);
@@ -160,20 +165,20 @@ impl App {
                     }
                 }
             }
-            Grab::Second => {
+            Grab::Second(old, from) => {
                 if let Starts::Race { x, side, .. } = &mut r.starts {
-                    *side = px(f.x, 4.0) - *x;
+                    *side = half(*x + old, f.x - from.x) - *x;
                 }
             }
-            Grab::Player(n) => {
+            Grab::Player(n, old, from) => {
                 if let Starts::Battle(p) = &mut r.starts {
-                    p[n] = (px(f.x, 4.0), px(f.y, 4.0));
+                    p[n] = (half(old.0, f.x - from.x), half(old.1, f.y - from.y));
                 }
             }
             Grab::Line(old, from) => r.finish = Some(moved(old, step(from))),
-            Grab::End(right) => {
+            Grab::End(right, off) => {
                 if let Some(k) = &mut r.finish {
-                    let edge = (f.x / 2.0).round() as i32;
+                    let edge = ((f.x - off.x) / 2.0).round() as i32;
                     let (x0, x1) = (k.x as i32, k.x as i32 + k.w as i32);
                     let (x0, x1) = if right { (x0, edge.clamp(x0 + 1, 64)) } else { (edge.clamp(0, x1 - 1), x1) };
                     (k.x, k.w) = (x0 as u8, (x1 - x0) as u8);
@@ -227,11 +232,16 @@ impl App {
         let Some(p) = &mut self.project else { return };
         let battle = !p.is_race(self.current);
         let original = p.original(self.current).map(|r| r.areas);
+        let own = p.is_added_arena(self.current);
         let doc = p.docs.get_mut(&self.current).unwrap();
         let count = doc.now.level.route.areas.len();
         gauge(ui, count, MAX_AREAS);
         let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
-        if !doc.now.level.route.is_aligned() {
+        if own {
+            self.rescue_button(ui);
+        }
+        let doc = self.project.as_mut().unwrap().docs.get_mut(&self.current).unwrap();
+        if !battle && !doc.now.level.route.is_aligned() {
             let b = look::wide(ui, true, look::primary(icon::FLAG_CHECKERED, "Number from the start"));
             let help = "The first kart must stand in the last area: laps are counted from there. The areas keep their order.";
             if look::tip(b, "Number from the start", "", help).clicked() {
@@ -246,7 +256,7 @@ impl App {
                 "In each numbered area, the computer karts head for the dot, at the speed of the area. Laps and Lakitu's rescues use the same areas."
             }));
             ui.label(small("Click an area to select it, drag it to move it, drag its dot or its corners.\nDrag outside the areas, or with Shift anywhere: new area.\nRight click: delete."));
-            for (name, what, color) in SPEEDS {
+            for (name, what, color) in SPEEDS.into_iter().filter(|_| !battle) {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                     ui.painter().rect_filled(r, 4.0, color);
@@ -274,18 +284,20 @@ impl App {
             });
         });
         let mut new = a;
-        ui.label(small("Speed"));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            for (k, (name, what, color)) in SPEEDS.into_iter().enumerate() {
-                let on = a.speed == k as u8;
-                let text = RichText::new(name).size(12.5).color(if on { Color32::BLACK } else { color });
-                let b = egui::Button::new(text).fill(if on { color } else { RAISED }).min_size(vec2(67.0, 28.0));
-                if ui.add(b).on_hover_text(what).clicked() {
-                    new.speed = k as u8;
+        if !battle {
+            ui.label(small("Speed"));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for (k, (name, what, color)) in SPEEDS.into_iter().enumerate() {
+                    let on = a.speed == k as u8;
+                    let text = RichText::new(name).size(12.5).color(if on { Color32::BLACK } else { color });
+                    let b = egui::Button::new(text).fill(if on { color } else { RAISED }).min_size(vec2(67.0, 28.0));
+                    if ui.add(b).on_hover_text(what).clicked() {
+                        new.speed = k as u8;
+                    }
                 }
-            }
-        });
+            });
+        }
         ui.label(small("Shape"));
         ui.horizontal(|ui| {
             for (shape, name) in Shape::ALL {
@@ -303,7 +315,9 @@ impl App {
                 }
             }
         });
-        ui.checkbox(&mut new.crossing, "The track crosses itself here").on_hover_text("Set by the game on the areas of a crossroads.");
+        if !battle {
+            ui.checkbox(&mut new.crossing, "The track crosses itself here").on_hover_text("Set by the game on the areas of a crossroads.");
+        }
         if new != a {
             doc.edit(|d| d.level.route.areas[n] = new);
         }
@@ -363,7 +377,7 @@ impl App {
             ui.checkbox(&mut self.line_follows, "The finish line follows the grid");
             ui.label(small("The finish line can also be moved alone, and its ends show where a lap is counted: it must cross the whole road.\n\nThe chequered line on the ground is a drawing: move it with the Select tool."));
         }
-        if !doc.now.level.route.is_aligned() {
+        if !battle && !doc.now.level.route.is_aligned() {
             let b = look::wide(ui, true, look::primary(icon::PATH, "Start the path here"));
             if look::tip(b, "Start the path here", "", "The path of the computer karts is numbered again from the finish line.").clicked() {
                 doc.edit(|a| a.level.route.align());
@@ -382,6 +396,7 @@ impl App {
     /// `at`: screen position of a point of the map, in tiles.
     pub(super) fn paint_path(&self, g: &egui::Painter, at: &dyn Fn(f32, f32) -> Pos2) {
         let Some(p) = &self.project else { return };
+        let race = p.is_race(self.current);
         let areas = &p.docs[&self.current].now.level.route.areas;
         let bounds = |a: &Area| Rect::from_two_pos(at(2.0 * a.x as f32, 2.0 * a.y as f32), at(2.0 * (a.x + a.w) as f32, 2.0 * (a.y + a.h) as f32));
         let target = |a: &Area| at(a.target.0 as f32, a.target.1 as f32);
@@ -392,7 +407,8 @@ impl App {
             g.add(egui::Shape::convex_polygon(corners(a.shape, bounds(a).shrink(0.5)), color(a).gamma_multiply(if on { 0.38 } else { 0.16 }), edge));
         }
         for (i, a) in areas.iter().enumerate() {
-            let (from, to) = (target(a), target(&areas[(i + 1) % areas.len()]));
+            // Nobody goes along the path in a battle: each area only leads to its own dot.
+            let (from, to) = if race { (target(a), target(&areas[(i + 1) % areas.len()])) } else { (bounds(a).center(), target(a)) };
             g.line_segment([from, to], Stroke::new(4.0, Color32::from_black_alpha(150)));
             g.line_segment([from, to], Stroke::new(2.0, Color32::WHITE));
         }

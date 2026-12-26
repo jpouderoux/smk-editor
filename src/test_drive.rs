@@ -19,6 +19,8 @@ pub enum Place {
     Arena,
     /// Track added to the game (see `extra`), from 0; `base`: track of the game that it uses. Time trial or Grand Prix
     Added { index: usize, base: usize, prix: bool },
+    /// The same for a battle arena
+    AddedArena { index: usize, base: usize },
 }
 
 impl Place {
@@ -99,7 +101,7 @@ pub fn cross_menus(core: &mut Core, kind: Kind, place: Place, go_on: &dyn Fn() -
 pub fn launch(core: &mut Core, place: Place, go_on: &dyn Fn() -> bool) -> Result<(), String> {
     let (number, state) = match place {
         Place::Race(n) | Place::GrandPrix(n) | Place::Added { base: n, .. } => (n, 0x02),
-        Place::Battle(n) => (n, 0x0e),
+        Place::Battle(n) | Place::AddedArena { base: n, .. } => (n, 0x0e),
         Place::Arena => (23, 0x0e),
     };
     skip(core, [pad::B, 0], 4, go_on)?;
@@ -110,6 +112,9 @@ pub fn launch(core: &mut Core, place: Place, go_on: &dyn Fn() -> bool) -> Result
                 let at = extra::WORD as usize & 0xffff;
                 core.poke(at, index as u8 + 1);
                 core.poke(at + 1, 1);
+            }
+            if let Place::AddedArena { index, .. } = place {
+                core.poke(extra::WORD as usize & 0xffff, index as u8 + 1);
             }
             if place == Place::Arena {
                 let at = arena::FLAG as usize & 0xffff;

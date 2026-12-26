@@ -10,17 +10,17 @@ Track and battle arena editor for Super Mario Kart, for Linux and Windows.
 
 It opens these ROMs (`.sfc` or `.smc`), which are not provided:
 
-| ROM | Tracks and arenas | New tracks | Additional arena |
+| ROM | Tracks and arenas | New tracks | New arenas |
 |---|---|---|---|
-| Super Mario Kart, USA and Europe | 24 | yes | no |
-| Super Mario Kart Deluxe, USA and Europe | 122 | yes | yes |
+| Super Mario Kart, USA and Europe | 24 | up to 20 | up to 16 |
+| Super Mario Kart Deluxe, USA and Europe | 122 | up to 25 | up to 20 |
 
 The Japanese version, and ROMs saved by Epic Edit, are not supported.
 
 ## Use
 
 1. Open a ROM: `File > Open ROM`, or drop the file on the window.
-2. Pick a track on the left. In Deluxe, `Add an arena` adds an eleventh entry to the first page of the battle menu. It starts as Koopa Island, ready to be changed.
+2. Pick a track on the left, or add one: `Add a track`, `Add an arena`.
 3. Edit, and click `Test` (F5) to play on the track right away.
 4. `Export ROM`, or `File > Export an IPS patch`. The ROM you opened is never overwritten. To go on later, open the exported ROM (`File > Open again` lists the last ones).
 
@@ -36,6 +36,18 @@ The card `Added track` gives its name in the menus (16 characters: A-Z, 0-9, spa
 
 **Road tool** (D): drag the dots; click beside the road for one more, right click on a dot to remove it. `Draw the track` then draws everything: road, natural borders, scenery, finish line, starts, "?" panels, coins, and the path of the computer karts. `Follow this track` reads the road of the current track, those of the game included. Drawing replaces the whole track; Ctrl+Z brings it back.
 
+## New arenas
+
+`Add an arena` adds an arena to the battle mode, in any scenery. The added arenas have their own pages in the battle menu: **press R** on the list of arenas, and L to go back. In Deluxe, they come after the second page of the game, once that one is unlocked. Three ways to begin:
+
+- **Empty ground**: choose a scenery, and draw in a large closed square. Items, starts and rescues are already in place.
+- **Ready-made arenas**: eight arenas to play as they are or to change.
+- **Copy the current arena**, those of the game included.
+
+The card `Added arena` gives its name (16 characters, 14 in Deluxe) and its place. When the ground has changed, `Place the rescues` finds again where Lakitu puts back a kart that falls. In Deluxe, `Place the gates` spreads those of Gate Rush over the ground, and the point S, in the middle of the map, is the place of the Shine: it must stay on the ground. Both can also be changed by hand (P and G). The players start where the Starts tool puts them.
+
+Deluxe has one more place, at the end of its first page: the dialog puts Koopa Island there. This arena always uses the Koopa Beach scenery and the starts of Battle Map 2, and has its own rescue zones (L).
+
 | Key | Tool | |
 |---|---|---|
 | B | Pencil | the brush is one tile (size 1 to 24) or a block taken from the palette or the map |
@@ -44,10 +56,10 @@ The card `Added track` gives its name in the menus (16 characters: A-Z, 0-9, spa
 | D | Road | draws a whole track from a few dots, see above |
 | O | Objects | oil, zippers, bumps, holes, puddles, walls... ready to lay in one click |
 | I | Items | "?" panels, coins, zippers, oil... 41 at most |
-| P | Computer karts | the path they follow, and their speed |
+| P | Computer karts | the path they follow, and their speed; in an arena, the rescues |
 | T | Starts | the grid, the finish line, the two players of a battle |
-| G | Gates | Gate Rush gates of the additional arena: two sets of 8 to 11; Q and E turn them |
-| L | Rescue | additional arena: for each zone of deep water, where Lakitu drops the kart |
+| G | Gates | Gate Rush gates of the arenas added to Deluxe: two sets of 8 to 14 (11 on the first page); Q and E turn them |
+| L | Rescue | arena of the first page of Deluxe: for each zone of deep water, where Lakitu drops the kart |
 | H | | whole map |
 | F5, Shift+F5 | Test | plays on the track, unsaved changes included: Grand Prix, or time trial |
 
@@ -59,7 +71,7 @@ Right click picks a tile, or deletes an object, an item, a gate or a zone. The w
 
 **Computer karts**: the map is divided in numbered areas. In each one, the computer karts head for its dot, at its speed (slow, medium, fast, flat out). Click an area to change it, drag it, its dot or its corners; drag outside the areas (or with Shift anywhere) to add one. The game counts the laps and places Lakitu's rescues with the same areas: every place where a kart may go should be in one. The numbers start just after the finish line.
 
-**Starts**: drag kart 1 to move the grid with the finish line, kart 2 to move the second column, the line or its ends to change where a lap is counted. The karts of a race always face up. The chequered line on the ground is a drawing, to be moved apart. The additional arena uses the starts of Battle Map 2.
+**Starts**: drag kart 1 to move the grid with the finish line, kart 2 to move the second column, the line or its ends to change where a lap is counted. The karts of a race always face up. The chequered line on the ground is a drawing, to be moved apart.
 
 **Borders**: paint with plain tiles, then click `Draw natural borders`: kerbs, edges and corners are drawn as in the tracks of the game. Narrow or sharp shapes may be rounded, and the places without a solution are listed. On Koopa Beach, the button draws a natural coast.
 
@@ -85,27 +97,46 @@ A gamepad works too. The game runs in a [libretro](https://www.libretro.com) cor
 - The moving things of the tracks (pipes, moles, Thwomps...) cannot be edited. After painting another route by hand, the path of the computer karts must be changed too; the Road tool does it.
 - The game does not keep the best times of the added tracks.
 - The Road tool does not draw Rainbow Road. On some themes of Deluxe, whose walls only exist in a few shapes, some borders have to be finished by hand: the editor lists them.
-- The ground of the additional arena always uses the Koopa Beach theme, and there is only one arena.
 - With another background, the animations of the usual one stop (the boos of Ghost Valley, for example). On three themes of Deluxe, the ground takes some colours of the background: the editor warns about it.
 - An edited original ROM may grow from 512 KiB to 1 MiB, and a Deluxe ROM from 3 to 4 MiB.
 
+## Icon in the taskbar
+
+On Windows, the icon is in the program. On Linux, open `File`, `About SMK Editor` and click `Add to the applications menu` (or run `smk-editor desktop-entry`): the program enters the menu of the desktop, and the taskbar shows its icon from the next start. Do it again if the program moves to another folder.
+
 ## Command line
 
-`smk-editor --help` lists the commands (picture of a track, import of a map, addition of Koopa Island or of the ten new tracks).
+`smk-editor --help` lists the commands (picture of a track, import of a map, addition of Koopa Island, of the ten new tracks or of the eight new arenas).
 
 ## Build
 
-    cargo build --release                     # Linux
-    scripts/build-windows-cross.sh [--smoke]  # Windows, from Linux
+On Linux (apt, dnf, pacman or zypper):
 
-    scripts/build-core.sh linux|windows [folder]   # emulator core, from the sources of snes9x2010
+    scripts/install-deps-linux.sh             # compiler, ALSA and udev, Rust with rustup
+    scripts/build-linux.sh [--smoke]          # program in target/release
 
-Rust 1.88 or later and a C++ compiler are needed (CaDiCaL, which draws the coasts and the borders), with the development files of ALSA and udev on Linux (`libasound2-dev`, `libudev-dev`).
+On Windows 10 or 11, in PowerShell:
+
+    powershell -ExecutionPolicy Bypass -File scripts\install-deps-windows.ps1   # rustup and GCC (WinLibs), with winget
+    powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1          # program in target\x86_64-pc-windows-gnu\release
+
+For Windows, from Linux:
+
+    scripts/install-deps-linux.sh --windows
+    scripts/build-windows-cross.sh [--smoke]
+
+`--smoke` opens the window once to check the program. The emulator core is built on Linux, for both systems, from the sources of [snes9x2010](https://github.com/libretro/snes9x2010). `build-linux.sh` does it when they are in `../snes9x2010`:
+
+    scripts/build-core.sh linux|windows [folder]
+
+Rust 1.88 or later and a C++ compiler are needed (for CaDiCaL, which draws the coasts and the borders).
 
     SMK_ROMS=/folder cargo test    # folder with us.sfc, eu.sfc, dx_us.sfc and dx_eu.sfc
                                    # SMK_CORE=/path/of/the/core to drive to every track
 
-`src/arena_patch.rs` is generated by `tools/gen_arena_patch.py US.sfc EU.sfc`, which holds the 65816 code of the additional arena.
+The icon files of `assets/icon` are made by `tools/make_icon.py`.
+
+`src/arena_patch.rs` is generated by `tools/gen_arena_patch.py US.sfc EU.sfc`, which holds the 65816 code of the arena of the first page. The code of the added tracks and arenas is in `src/extra.rs`.
 
 ## Licence and credits
 

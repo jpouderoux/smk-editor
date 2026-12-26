@@ -324,7 +324,7 @@ fn every_track_can_be_tested(wanted: Kind) {
                 let theme = match place {
                     Place::Race(n) | Place::GrandPrix(n) | Place::Battle(n) => rom.track(n).unwrap().theme,
                     Place::Arena => theme::BEACH,
-                    Place::Added { .. } => unreachable!(),
+                    Place::Added { .. } | Place::AddedArena { .. } => unreachable!(),
                 };
                 assert_eq!(core.peek(0x126), theme, "{kind:?} {place:?}");
                 core.run([0, 0], true);
@@ -343,7 +343,7 @@ fn every_track_can_be_tested(wanted: Kind) {
                         (starts(n).karts(), karts)
                     }
                     Place::Battle(n) => (starts(n).karts(), vec![kart(0), kart(1)]),
-                    Place::Added { .. } => unreachable!(),
+                    Place::Added { .. } | Place::AddedArena { .. } => unreachable!(),
                     Place::Arena => (arena::STARTS.map(|s| (8 * s.0, 8 * s.1)).to_vec(), vec![kart(0), kart(1)]),
                 };
                 assert_eq!(found, wanted, "{kind:?} {place:?}");
@@ -792,7 +792,7 @@ fn added_tracks(rom: &Rom, bases: &[usize]) -> Vec<smk_core::extra::Extra> {
         }
         level.route.finish.as_mut().unwrap().line += 8;
         level.route.areas.iter_mut().for_each(|a| a.speed = 1);
-        smk_core::extra::Extra { name: format!("NEW TRACK {i}"), slot: 3 * i + 1, base, obstacles: i % 2 == 0, level }
+        smk_core::extra::Extra { name: format!("NEW TRACK {i}"), slot: 3 * i + 1, base, obstacles: i % 2 == 0, level, gates: Default::default() }
     };
     bases.iter().enumerate().map(one).collect()
 }
@@ -853,7 +853,7 @@ fn added_tracks_round_trip() {
         // As many as the menu holds
         let full: Vec<_> = (0..smk_core::extra::places(kind)).map(|i| {
             let base = bases[i % bases.len()];
-            smk_core::extra::Extra { name: format!("T{i}"), slot: i, base, obstacles: true, level: rom.track(base).unwrap() }
+            smk_core::extra::Extra { name: format!("T{i}"), slot: i, base, obstacles: true, level: rom.track(base).unwrap(), gates: Default::default() }
         }).collect();
         let full_rom = rom.build(contents(&full, arena.as_ref(), &landscapes)).unwrap();
         eprintln!("{kind:?}: {} KiB with all the places used", full_rom.len() / 1024);
@@ -954,7 +954,7 @@ fn gallery_is_driven(wanted: Kind, half: usize) {
         (0..gallery::SKIES.len()).for_each(|k| sky.push(gallery::sky(&rom, k).unwrap()));
         let extras: Vec<_> = gallery::TRACKS.iter().skip(half * 5).zip(levels).enumerate().map(|(slot, (m, mut level))| {
             m.sky.iter().for_each(|k| level.background = smk_core::background::custom(*k));
-            smk_core::extra::Extra { name: m.name.into(), slot, base: gallery::base(&rom, m.theme).unwrap(), obstacles: false, level }
+            smk_core::extra::Extra { name: m.name.into(), slot, base: gallery::base(&rom, m.theme).unwrap(), obstacles: false, level, gates: Default::default() }
         }).collect();
         let new = rom.build(contents(&extras, None, &sky)).unwrap();
         added_are_driven(&rom, kind, new, &extras, 90);
@@ -1017,7 +1017,7 @@ fn sharp_bends() {
                     image::save_buffer(format!("{d}/star_{kind:?}_{t}.png"), &level.draw(rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
                 }
                 assert!(failed.len() < 2);
-                smk_core::extra::Extra { name: format!("STAR {t}"), slot, base: smk_core::gallery::base(rom, t).unwrap(), obstacles: false, level }
+                smk_core::extra::Extra { name: format!("STAR {t}"), slot, base: smk_core::gallery::base(rom, t).unwrap(), obstacles: false, level, gates: Default::default() }
             }) }).collect();
             work.into_iter().map(|w| w.join().unwrap()).collect()
         });
@@ -1206,5 +1206,335 @@ fn a_loop_in_every_theme() {
                 image::save_buffer(format!("{d}/loop_{t}.png"), &l.draw(rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
             }
         }); }));
+    }
+}
+
+/// Arenas in the pages added to the battle menu: one per theme, on the ground of a race track.
+fn new_arenas(rom: &Rom) -> Vec<smk_core::extra::Extra> {
+    use smk_core::arena::Gate;
+    use smk_core::route::Starts;
+    let bases: Vec<usize> = (0..rom.tables.tracks).filter(|&n| rom.is_battle(n)).collect();
+    one_per_theme(rom).into_iter().take(smk_core::extra::arena_places(rom.kind) - 1).enumerate().map(|(i, from)| {
+        let mut level = rom.track(from).unwrap();
+        let karts = level.route.starts.karts();
+        level.route.starts = Starts::Battle([karts[7], karts[0]].map(|(x, y)| (x as i16, y as i16)));
+        level.route.finish = None;
+        level.route.areas.truncate(9);
+        level.items = (0..5 + i as u8).map(|k| Item { code: k % 4, x: 10 + 3 * k, y: 20 + i as u8 }).collect();
+        let gate = |k: u16| Gate { x: 100 + 38 * k + i as u16, y: 300 + 8 * k, angle: 0x1000 * k };
+        let gates = if rom.kind.is_deluxe() { [(0..8 + i as u16 % 7).map(gate).collect(), (12..21).map(gate).collect()] } else { Default::default() };
+        // The first place of the first page, and the last one of the last page, stay empty.
+        smk_core::extra::Extra { name: format!("ARENA {}", (b'A' + i as u8) as char), slot: i + 1, base: bases[i % bases.len()], obstacles: false, level, gates }
+    }).collect()
+}
+
+#[test]
+fn new_arenas_round_trip() {
+    for (kind, data) in roms() {
+        let rom = Rom::parse(data.clone()).unwrap();
+        let mut extras = new_arenas(&rom);
+        let races = added_tracks(&rom, &one_per_theme(&rom)[..6]);
+        for with_races in [false, true] {
+            if with_races {
+                // In any order
+                extras.splice(1..1, races.iter().cloned());
+            }
+            let deluxe = kind.is_deluxe().then(Arena::koopa_island);
+            let new = rom.build(contents(&extras, deluxe.as_ref(), &[])).unwrap();
+            if let Ok(d) = std::env::var("SMK_OUT") {
+                std::fs::write(format!("{d}/arenas_{kind:?}_{with_races}.sfc"), &new).unwrap();
+            }
+            let again = Rom::parse(new.clone()).unwrap();
+            assert!(again.extras == extras, "{kind:?}");
+            assert!(again.arena().unwrap() == deluxe);
+            assert!(again.build(contents(&extras, deluxe.as_ref(), &[])).unwrap() == new, "{kind:?}: not stable");
+            for id in 0..rom.tables.tracks {
+                assert!(again.track(id).unwrap() == rom.track(id).unwrap());
+            }
+            let back = Rom::parse(again.build(contents(&[], None, &[])).unwrap()).unwrap();
+            let before = rom.build(contents(&[], None, &[])).unwrap();
+            let left = (0..before.len()).filter(|&i| back.data[i] != before[i] && !(0xffd7..0xffe0).contains(&i)).count();
+            assert_eq!(left, 0, "{kind:?}: something is left in the ROM");
+        }
+    }
+}
+
+/// Every added arena is chosen in the menu with the pad, then played: everything in memory is its own.
+fn new_arenas_are_played(wanted: Kind) {
+    use smk_core::emulator::{self, Core, pad};
+    use smk_core::extra::{arena_places, places};
+    use smk_core::test_drive::{Place, cross_menus, launch};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(library) = emulator::find() else { return };
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let deluxe = kind.is_deluxe();
+        let rows = if deluxe { 10 } else { 4 };
+        assert!(arena_places(kind) % rows == 0 && places(kind) > 0);
+        let mut extras = new_arenas(&rom);
+        extras.extend(added_tracks(&rom, &one_per_theme(&rom)[..3]));
+        let arena = deluxe.then(Arena::koopa_island);
+        let new = rom.build(contents(&extras, arena.as_ref(), &[])).unwrap();
+        let word = |core: &Core, a: usize| core.peek(a) as i32 | (core.peek(a + 1) as i32) << 8;
+        let check = |core: &Core, level: &level::Level, what: &str| {
+            assert_eq!(core.peek(0x126), level.theme, "{what}: theme");
+            let kart = |n: usize| (word(core, 0x1018 + 0x100 * n), word(core, 0x101c + 0x100 * n));
+            assert_eq!(vec![kart(0), kart(1)], level.route.starts.karts(), "{what}: starts");
+            same_areas(core, &level.route, what);
+            let wrong = level.with_items(&rom).iter().enumerate().filter(|(i, t)| core.peek(0x1_0000 + i) != **t).count();
+            assert!(wrong < 64, "{what}: {wrong} tiles differ");
+        };
+        let run = |core: &mut Core, pads: [u16; 2], n: usize| (0..n).for_each(|_| core.run(pads, false));
+        let press = |core: &mut Core, key: u16| {
+            run(core, [key, 0], 4);
+            run(core, [0, 0], 60);
+            core.take_sound();
+        };
+        // Answer yes, and wait for the battle.
+        let enter = |core: &mut Core| {
+            press(core, pad::B);
+            for i in 0..900 {
+                core.run([0, 0], false);
+                if i > 100 && core.peek(0x36) == 14 { break; }
+            }
+        };
+        // Modes of Deluxe: Balloon Battle, Gate Rush, Shine Thief
+        for mode in 0..if deluxe { 3 } else { 1 } {
+            let mut core = Core::start(&library, new.clone()).unwrap();
+            run(&mut core, [0, 0], 702);
+            let start = if !deluxe { "BDBDDBB..BbBb..." } else { ["BDBDDBBDDBB..BbBb...", "BDBDDBDBDDBB..BbBb...", "BDBDDBDDBDDBB..BbBb..."][mode] };
+            for k in start.chars() {
+                let pads = match k { 'B' => [pad::B, 0], 'b' => [0, pad::B], 'D' => [pad::DOWN, 0], _ => [0, 0] };
+                run(&mut core, pads, 4);
+                run(&mut core, [0, 0], if k == '.' { 96 } else { 70 });
+            }
+            let what = format!("{kind:?} mode {mode}");
+            assert_eq!(core.peek(0x36), 22, "{what}: battle menu");
+            let menu = core.save().unwrap();
+            let page = |core: &Core| core.peek(0x9db) >> 4;
+            let arenas: Vec<_> = extras.iter().filter(|e| rom.is_battle(e.base)).collect();
+            let last = arenas.iter().map(|e| e.slot / rows + 1).max().unwrap() as u8;
+            // The pages have an end on both sides.
+            press(&mut core, pad::L);
+            assert_eq!(page(&core), 0);
+            (0..last + 2).for_each(|_| press(&mut core, pad::R));
+            assert_eq!(page(&core), last, "{what}");
+            press(&mut core, pad::L);
+            assert_eq!(page(&core), last - 1);
+            if deluxe {
+                // With the second page of the game
+                assert!(core.restore(&menu));
+                core.poke(0xb58, 1);
+                let seen: Vec<_> = [pad::R, pad::R, pad::R, pad::L, pad::L, pad::L].into_iter().map(|k| { press(&mut core, k); (core.peek(0xb25), page(&core)) }).collect();
+                let end = if last > 1 { [(0, 2), (0, 1), (1, 0), (0, 0)] } else { [(0, 1), (1, 0), (0, 0), (0, 0)] };
+                assert_eq!(seen[2..], end, "{what}");
+                assert_eq!(seen[..2], [(1, 0), (0, 1)], "{what}");
+            }
+            let step = if mode == 0 { 1 } else { 5 };
+            for e in arenas.iter().step_by(step) {
+                let what = format!("{what}, {}", e.name);
+                assert!(core.restore(&menu));
+                (0..e.slot / rows + 1).for_each(|_| press(&mut core, pad::R));
+                let row = e.slot % rows;
+                (0..if deluxe { row % 5 } else { row }).for_each(|_| press(&mut core, pad::DOWN));
+                if deluxe && row >= 5 { press(&mut core, pad::RIGHT); }
+                press(&mut core, pad::B);
+                run(&mut core, [0, 0], 120);
+                assert_eq!(core.peek(0x124) as usize, e.base, "{what}: base");
+                enter(&mut core);
+                assert_eq!(core.peek(0x36), 14, "{what}: in battle");
+                assert!(!core.save().unwrap().is_empty());
+                check(&core, &e.level, &what);
+                if let Ok(d) = std::env::var("SMK_OUT") {
+                    core.run([0, 0], true);
+                    let f = core.frame();
+                    image::save_buffer(format!("{d}/arena_{kind:?}_{mode}_{}.png", e.level.theme), &f.pixels.iter().flat_map(|p| p.to_vec()).collect::<Vec<u8>>(), f.width as u32, f.height as u32, image::ColorType::Rgb8).unwrap();
+                }
+                if mode == 1 {
+                    // Gate Rush: a kart that crosses the gate brings another one of the same set.
+                    let gate = |core: &Core| (word(core, 0xa00), word(core, 0xa02));
+                    let place = |g: &smk_core::arena::Gate| (g.x as i32, g.y as i32);
+                    let set = e.gates.iter().position(|s| s.iter().any(|g| gate(&core) == place(g)));
+                    let set = &e.gates[set.unwrap_or_else(|| panic!("{what}: gate {:?}", gate(&core)))];
+                    let mut seen = std::collections::BTreeSet::new();
+                    run(&mut core, [0, 0], 500);
+                    for _ in 0..12 {
+                        let at = gate(&core);
+                        let g = set.iter().find(|g| place(g) == at).unwrap_or_else(|| panic!("{what}: gate {at:?}"));
+                        seen.insert(at);
+                        let angle = g.angle as f32 / 65536.0 * std::f32::consts::TAU;
+                        for d in (-40..=40).step_by(4) {
+                            let to = [at.0 as f32 + d as f32 * angle.sin(), at.1 as f32 - d as f32 * angle.cos()];
+                            (0..2).for_each(|k| (0..2).for_each(|b| core.poke(0x1018 + 4 * k + b, (to[k] as i32 >> (8 * b)) as u8)));
+                            run(&mut core, [0, 0], 1);
+                        }
+                        run(&mut core, [0, 0], 200);
+                    }
+                    eprintln!("{what}: {} gates seen of {}", seen.len(), set.len());
+                }
+            }
+            // An arena of the game after an added one
+            if mode == 0 {
+                assert!(core.restore(&menu));
+                press(&mut core, pad::R);
+                press(&mut core, pad::DOWN);
+                press(&mut core, pad::B);
+                run(&mut core, [0, 0], 120);
+                // "Is this OK?" No.
+                press(&mut core, pad::RIGHT);
+                press(&mut core, pad::B);
+                run(&mut core, [0, 0], 120);
+                press(&mut core, pad::L);
+                press(&mut core, pad::B);
+                run(&mut core, [0, 0], 120);
+                enter(&mut core);
+                let second = 23;
+                assert_eq!((core.peek(0x36), core.peek(0x124), core.peek(0x9da)), (14, second, 0), "{what}: back to the game");
+                check(&core, &rom.track(second as usize).unwrap(), &format!("{what}, second arena of the game"));
+            }
+        }
+        // As the editor tests them
+        let first = Place::AddedArena { index: 0, base: extras[0].base };
+        let mut core = Core::start(&library, new).unwrap();
+        cross_menus(&mut core, kind, first, &|| true).unwrap();
+        let menu = core.save().unwrap();
+        for (index, e) in extras.iter().enumerate().filter(|e| rom.is_battle(e.1.base)) {
+            assert!(core.restore(&menu));
+            launch(&mut core, Place::AddedArena { index, base: e.base }, &|| true).unwrap();
+            check(&core, &e.level, &format!("{kind:?} test of {}", e.name));
+        }
+        assert!(core.restore(&menu));
+        launch(&mut core, Place::Battle(22), &|| true).unwrap();
+        check(&core, &rom.track(22).unwrap(), &format!("{kind:?} track 22"));
+    }
+}
+#[test]
+fn new_arenas_original_us() {
+    new_arenas_are_played(Kind::OriginalUs);
+}
+#[test]
+fn new_arenas_original_eu() {
+    new_arenas_are_played(Kind::OriginalEu);
+}
+#[test]
+fn new_arenas_deluxe_us() {
+    new_arenas_are_played(Kind::DeluxeUs);
+}
+#[test]
+fn new_arenas_deluxe_eu() {
+    new_arenas_are_played(Kind::DeluxeEu);
+}
+
+/// The ready-made arenas are whole, nothing is wrong in them, and a kart that falls comes back to the ground.
+fn arenas_of_the_gallery(wanted: Kind) {
+    use smk_core::battle;
+    use smk_core::emulator::{self, Core, pad};
+    use smk_core::test_drive::{Place, cross_menus, launch};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let (extras, skies) = battle::all(&rom).unwrap();
+        for (i, (e, m)) in extras.iter().zip(&battle::ARENAS).enumerate() {
+            let th = theme::load(&rom, m.theme, m.theme).unwrap();
+            if let Ok(d) = std::env::var("SMK_OUT") {
+                image::save_buffer(format!("{d}/battle_{kind:?}_{i}.png"), &e.level.draw(&rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
+            }
+            let issues: Vec<_> = battle::check(&e.level, &e.gates, &rom, &th).into_iter().map(|i| i.text).collect();
+            assert!(issues.is_empty(), "{kind:?} {}: {issues:?}", e.name);
+        }
+        let new = rom.build(contents(&extras, None, &skies)).unwrap();
+        let again = Rom::parse(new.clone()).unwrap();
+        assert!(again.extras == extras && again.landscapes == skies);
+        if let Ok(d) = std::env::var("SMK_OUT") { std::fs::write(format!("{d}/battle_{kind:?}.sfc"), &new).unwrap(); }
+        let Some(library) = emulator::find() else { return };
+        let place = |index: usize| Place::AddedArena { index, base: extras[index].base };
+        let mut core = Core::start(&library, new).unwrap();
+        cross_menus(&mut core, kind, place(0), &|| true).unwrap();
+        let menu = core.save().unwrap();
+        for (index, e) in extras.iter().enumerate() {
+            let th = theme::load(&rom, e.level.theme, e.level.theme).unwrap();
+            assert!(core.restore(&menu));
+            launch(&mut core, place(index), &|| true).unwrap();
+            let surface = |x: i32, y: i32| e.level.tile(x, y).map(|t| th.surface[t as usize]);
+            let kart = |core: &Core| { let w = |a: usize| (core.peek(a) as i32 | (core.peek(a + 1) as i32) << 8) / 8; (w(0x1018), w(0x101c)) };
+            (0..500).for_each(|_| core.run([0, 0], false));
+            // Three falls far from each other
+            let falls: Vec<(i32, i32)> = (0..128 * 128).map(|i| (i % 128, i / 128)).filter(|&(x, y)| (-1..=1).all(|b| (-1..=1).all(|a| surface(x + a, y + b).is_some_and(theme::is_fall)))).collect();
+            for k in 0..if falls.is_empty() { 0 } else { 3 } {
+                let from = falls[(2 * k + 1) * falls.len() / 6];
+                for (a, v) in [(0x1018, 8 * from.0), (0x101c, 8 * from.1)] { (0..2).for_each(|b| core.poke(a + b, (v >> (8 * b)) as u8)); }
+                (0..700).for_each(|_| core.run([0, 0], false));
+                core.take_sound();
+                let (x, y) = kart(&core);
+                let to = e.level.route.areas[e.level.route.area_at((8 * from.0, 8 * from.1)).unwrap()].target;
+                eprintln!("{kind:?} {}: {from:?} -> {:?}, wanted {to:?}", e.name, (x, y));
+                assert!(surface(x, y).is_some_and(theme::is_road) && (x - to.0 as i32).abs() + (y - to.1 as i32).abs() < 8, "{kind:?} {}: {from:?} -> {:?}, wanted {to:?}", e.name, (x, y));
+            }
+            // At full speed in all directions, nobody leaves the map. In deep water, the game lets a kart drift for some seconds.
+            let mut ground = 0;
+            for f in 0..1500 {
+                core.run([pad::B | if f / 90 % 3 == 0 { pad::LEFT } else { 0 }, pad::B | if f / 70 % 4 == 0 { pad::RIGHT } else { 0 }], false);
+                let (x, y) = kart(&core);
+                assert!((1..127).contains(&x) && (1..127).contains(&y), "{kind:?} {}: at {x}, {y}", e.name);
+                ground += surface(x, y).is_some_and(theme::is_road) as i32;
+                if f % 500 == 0 { core.take_sound(); }
+            }
+            eprintln!("{kind:?} {}: {} % on the ground", e.name, ground / 15);
+            assert!(ground > 450, "{kind:?} {}: {ground} frames on the ground", e.name);
+        }
+    }
+}
+#[test]
+fn arenas_original_us() {
+    arenas_of_the_gallery(Kind::OriginalUs);
+}
+#[test]
+fn arenas_original_eu() {
+    arenas_of_the_gallery(Kind::OriginalEu);
+}
+#[test]
+fn arenas_deluxe_us() {
+    arenas_of_the_gallery(Kind::DeluxeUs);
+}
+#[test]
+fn arenas_deluxe_eu() {
+    arenas_of_the_gallery(Kind::DeluxeEu);
+}
+
+/// The ground that a new arena begins with, in every theme
+#[test]
+fn empty_arenas() {
+    use smk_core::{battle, circuit};
+    for (kind, data) in roms().into_iter().filter(|r| matches!(r.0, Kind::DeluxeUs)) {
+        let rom = Rom::parse(data).unwrap();
+        std::thread::scope(|s| (0..rom.tables.themes as u8).map(|n| 2 * n).filter(|&t| t != circuit::RAINBOW).for_each(|t| { let rom = &rom; s.spawn(move || {
+            let e = battle::extra(rom, &battle::plain(t), 0).unwrap();
+            let th = theme::load(rom, t, t).unwrap();
+            let issues: Vec<_> = battle::check(&e.level, &e.gates, rom, &th).into_iter().map(|i| i.text).collect();
+            eprintln!("{kind:?} empty {}: {issues:?}", theme::name(t));
+            if let Ok(d) = std::env::var("SMK_OUT") {
+                image::save_buffer(format!("{d}/empty_{t:02}.png"), &e.level.draw(rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
+            }
+            assert!(issues.is_empty(), "{}", theme::name(t));
+        }); }));
+    }
+}
+
+/// ROMs written before the arenas could be added: the older blocks are still read, and leave nothing behind.
+#[test]
+fn older_roms_are_read() {
+    let Ok(dir) = std::env::var("SMK_ROMS") else { return };
+    for (kind, data) in roms() {
+        let name = format!("{dir}/old_{kind:?}.sfc");
+        let Ok(old) = std::fs::read(&name) else { eprintln!("{name}: none"); continue };
+        let old = Rom::parse(old).unwrap();
+        eprintln!("{kind:?}: {} old tracks, {} landscapes", old.extras.len(), old.landscapes.len());
+        assert!(old.extras.len() == 10 && old.landscapes.len() == 3 && old.extras.iter().any(|e| e.level.background != e.level.theme));
+        let new = Rom::parse(old.export(&[], None, &[]).unwrap()).unwrap();
+        assert!(new.extras == old.extras && new.landscapes == old.landscapes);
+        let back = old.build(contents(&[], None, &[])).unwrap();
+        let before = Rom::parse(data).unwrap().build(contents(&[], None, &[])).unwrap();
+        assert!((0..before.len()).all(|i| back[i] == before[i] || (0xffd7..0xffe0).contains(&i)), "{kind:?}");
+        assert!(back[before.len()..].iter().skip(8).all(|&b| b == 0), "{kind:?}: something is left");
     }
 }

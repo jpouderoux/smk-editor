@@ -96,7 +96,7 @@ pub fn all(rom: &Rom) -> Result<(Vec<Extra>, Vec<Sky>), String> {
         if let Some(k) = m.sky {
             level.background = crate::background::custom(k);
         }
-        extras.push(Extra { name: m.name.into(), slot, base: base(rom, m.theme).ok_or("no track with this theme")?, obstacles: false, level });
+        extras.push(Extra { name: m.name.into(), slot, base: base(rom, m.theme).ok_or("no track with this theme")?, obstacles: false, level, gates: Default::default() });
     }
     Ok((extras, (0..3).map(|k| sky(rom, k)).collect::<Result<_, _>>()?))
 }
@@ -104,6 +104,11 @@ pub fn all(rom: &Rom) -> Result<(Vec<Extra>, Vec<Sky>), String> {
 /// First race track of the game with a theme
 pub fn base(rom: &Rom, theme: u8) -> Option<usize> {
     (0..rom.tables.tracks).find(|&n| !rom.is_battle(n) && rom.data[rom.tables.track_themes + n] == theme)
+}
+
+/// Place of the added arenas in the menus
+pub fn where_to_battle(kind: Kind) -> &'static str {
+    if kind.is_deluxe() { "On the list of arenas of the game, press R (twice if its second page is unlocked): the added arenas come after its own (L goes back)." } else { "On the list of arenas of the game, press R: the added arenas are on the next pages (L goes back)." }
 }
 
 /// Place of the first added cup in the menus

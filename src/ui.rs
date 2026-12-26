@@ -176,25 +176,13 @@ pub fn chequers(painter: &egui::Painter, rect: Rect, cell: f32, dark: Color32, l
     }
 }
 
-/// Flag on a yellow tile: one definition for the window icon and the drawn logo.
-fn logo_dark(x: f32, y: f32) -> bool {
-    let pole = (0.22..0.29).contains(&x) && (0.18..0.84).contains(&y);
-    let flag = (0.29..0.81).contains(&x) && (0.2..0.59).contains(&y);
-    pole || (flag && ((((x - 0.29) / 0.13) as i32) + (((y - 0.2) / 0.13) as i32)) % 2 == 0)
-}
+/// Made by tools/make_icon.py, with the shapes of `logo`.
+pub const ICON: &[u8] = include_bytes!("../assets/icon/smk-editor.png");
 pub fn window_icon() -> egui::IconData {
-    let n = 128;
-    let mut rgba = Vec::new();
-    for i in 0..n * n {
-        let (x, y) = ((i % n) as f32 + 0.5, (i / n) as f32 + 0.5);
-        let r = 28.0;
-        let c = |v: f32| (r - v).max(v - (n as f32 - r)).max(0.0);
-        let inside = (c(x).powi(2) + c(y).powi(2)).sqrt() <= r;
-        let color = if logo_dark(x / n as f32, y / n as f32) { ON_ACCENT } else { ACCENT };
-        rgba.extend(if inside { color.to_array() } else { [0; 4] });
-    }
-    egui::IconData { rgba, width: n, height: n }
+    let i = image::load_from_memory(ICON).unwrap().into_rgba8();
+    egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
 }
+/// Flag on a yellow tile, as the icon of the program.
 pub fn logo(painter: &egui::Painter, min: Pos2, size: f32) {
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(min + vec2(x, y) * size, vec2(w, h) * size);
     painter.rect_filled(at(0.0, 0.0, 1.0, 1.0), size * 0.22, ACCENT);

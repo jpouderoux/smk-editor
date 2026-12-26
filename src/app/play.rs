@@ -249,6 +249,7 @@ impl App {
         let place = match self.current {
             Id::Arena => Place::Arena,
             // The ROM to test holds this added track only.
+            Id::Added(_) if p.is_added_arena(self.current) => Place::AddedArena { index: 0, base: p.base(self.current).unwrap_or(0) },
             Id::Added(_) => Place::Added { index: 0, base: p.base(self.current).unwrap_or(0), prix },
             Id::Track(n) if p.rom.is_battle(n) => Place::Battle(n),
             Id::Track(n) if prix => Place::GrandPrix(n),

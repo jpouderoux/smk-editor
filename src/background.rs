@@ -318,12 +318,16 @@ pub fn custom_index(number: u8) -> Option<usize> {
 /// First version, without added landscapes nor tracks
 const MAGIC_1: &[u8; 8] = b"SMKBG1\0\0";
 const CODE_1: usize = TABLE + 2 * (ARENA + 1);
-const MAGIC: &[u8; 8] = b"SMKBG2\0\0";
+/// Second version, with 25 added tracks: what follows their two tables was nearer
+const MAGIC_2: &[u8; 8] = b"SMKBG2\0\0";
+const CLOSER: usize = 3 * (EXTRAS_MAX - 25);
+const MAGIC: &[u8; 8] = b"SMKBG3\0\0";
 /// Entry of the additional arena, after those of the 122 tracks.
 pub const ARENA: usize = 122;
 /// The added tracks come next.
 pub(crate) const EXTRAS: usize = ARENA + 1;
-const EXTRAS_MAX: usize = 25;
+/// 25 race tracks, 20 arenas
+const EXTRAS_MAX: usize = 45;
 const ENTRIES: usize = EXTRAS + EXTRAS_MAX;
 /// Magic number, length of the block, then one word per entry: address of its data in the bank.
 const TABLE: usize = 10;
@@ -410,19 +414,29 @@ fn originals(rom: &Rom) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
-/// Block written by a previous export, and whether it is of the first version. The first hook calls the start of its code.
-fn installed(rom: &Rom) -> Option<(usize, bool)> {
-    let at = hooks(rom.kind).pictures;
-    [(CODE, MAGIC), (CODE_1, MAGIC_1)].into_iter().find_map(|(code, magic)| {
-        let block = rom.pointer(at + 1).checked_sub(code)?;
-        (rom.data[at] == 0x22 && rom.data.get(block..block + 8)? == magic).then_some((block, magic == MAGIC_1))
+/// Block written by a previous export
+struct Block {
+    at: usize,
+    /// Entries of its first table
+    entries: usize,
+    /// Its place for the parts that follow the tables of the added tracks; `None` in the first version
+    rest: Option<usize>,
+}
+
+/// The first hook calls the start of the code of the block.
+fn installed(rom: &Rom) -> Option<Block> {
+    let hook = hooks(rom.kind).pictures;
+    let versions = [(CODE, MAGIC, ENTRIES, Some(0)), (CODE - CLOSER, MAGIC_2, EXTRAS + 25, Some(CLOSER)), (CODE_1, MAGIC_1, EXTRAS, None)];
+    versions.into_iter().find_map(|(code, magic, entries, closer)| {
+        let at = rom.pointer(hook + 1).checked_sub(code)?;
+        (rom.data[hook] == 0x22 && rom.data.get(at..at + 8)? == magic).then(|| Block { at, entries, rest: closer.and_then(|c| at.checked_sub(c)) })
     })
 }
 
 /// The added landscapes of the ROM
 pub(crate) fn read_customs(rom: &Rom) -> Result<Vec<Sky>, String> {
-    let Some((block, false)) = installed(rom) else { return Ok(vec![]) };
-    let colours = block + rom.word(block + CUSTOMS + 1) as usize;
+    let Some((block, start)) = installed(rom).and_then(|b| Some((b.rest?, b.at))) else { return Ok(vec![]) };
+    let colours = start + rom.word(block + CUSTOMS + 1) as usize;
     let unpack = |table: usize, k: usize| Ok::<_, String>(decompress(&rom.data, rom.pointer(block + table + 3 * (THEMES + k)))?.0);
     (0..(rom.data[block + CUSTOMS] as usize).min(CUSTOM_MAX))
         .map(|k| {
@@ -450,7 +464,7 @@ pub fn clash(rom: &Rom, ground: u8, sky: u8) -> Result<bool, String> {
 
 /// Theme whose landscape is used by a track (or by [`ARENA`]), if it is not its own.
 pub fn read(rom: &Rom, entry: usize) -> Option<u8> {
-    let (block, _) = installed(rom).filter(|b| !b.1 || entry < EXTRAS)?;
+    let block = installed(rom).filter(|b| entry < b.entries)?.at;
     let at = rom.word(block + TABLE + 2 * entry);
     (at != NONE).then(|| {
         let n = rom.word((block & 0x3f_0000) | at as usize) as usize / 3;
@@ -690,7 +704,7 @@ found:
 /// none: the game is as it was. `bases`: for each added track, the track of the game that it uses.
 pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)], bases: &[u8]) -> Result<(), String> {
     let old = originals(rom);
-    if let Some((block, _)) = installed(rom) {
+    if let Some(Block { at: block, .. }) = installed(rom) {
         let len = rom.word(block + 8) as usize;
         rom.data[block..block + len].fill(0);
         for (at, bytes) in &old {

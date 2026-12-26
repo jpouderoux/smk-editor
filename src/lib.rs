@@ -5,6 +5,7 @@ pub mod arena;
 pub mod asm65;
 mod arena_patch;
 pub mod background;
+pub mod battle;
 pub mod borders;
 pub mod circuit;
 pub mod coast;

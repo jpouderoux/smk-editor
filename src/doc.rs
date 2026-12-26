@@ -167,7 +167,7 @@ impl Doc {
     }
     pub fn added(e: Extra, in_rom: bool) -> Doc {
         let info = Info { slot: e.slot, base: e.base, obstacles: e.obstacles };
-        let now = Arena { name: e.name, level: e.level, gates: [vec![], vec![]], zones: vec![], extra: Some(info), road: None };
+        let now = Arena { name: e.name, level: e.level, gates: e.gates, zones: vec![], extra: Some(info), road: None };
         Doc { history: History::new(now, in_rom), is_arena: false }
     }
     pub fn arena(a: Arena, in_rom: bool) -> Doc {
