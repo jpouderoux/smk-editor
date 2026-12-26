@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Windows x64 build from Linux. Prerequisites: sudo apt install mingw-w64 (and wine for --smoke);
-# rustup target add x86_64-pc-windows-gnu
+# rustup target add x86_64-pc-windows-gnu (scripts/install-deps-linux.sh --windows does it all)
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 target=x86_64-pc-windows-gnu
