@@ -2,7 +2,7 @@
 use crate::arena::{self, Arena};
 use crate::background::{self, Sky};
 use crate::codec::{compress, decompress};
-use crate::extra::{self, Extra};
+use crate::extra::{self, Extra, Moved};
 use crate::level::{Item, Level, MAX_ITEMS, SIZE};
 use crate::route::{self, Route};
 
@@ -55,6 +55,8 @@ pub struct Rom {
     pub tables: Tables,
     /// Tracks added to the game; their numbers follow those of its own tracks. `data` holds none of their code.
     pub extras: Vec<Extra>,
+    /// Tracks of the game that are not at their own place in the menus
+    pub moved: Vec<Moved>,
     /// Landscapes added to the game
     pub landscapes: Vec<Sky>,
     /// The ROM as it was opened, without header
@@ -70,6 +72,7 @@ pub struct Contents<'a> {
     /// Landscapes changed, with their theme
     pub skies: &'a [(u8, &'a Sky)],
     pub extras: &'a [Extra],
+    pub moved: &'a [Moved],
     pub landscapes: &'a [Sky],
 }
 
@@ -146,10 +149,10 @@ impl Rom {
                 patterns: if us { 0x4_f23d } else { 0x4_f159 },
             }
         };
-        let mut rom = Rom { kind, original, data, tables, extras: vec![], landscapes: vec![] };
+        let mut rom = Rom { kind, original, data, tables, extras: vec![], moved: vec![], landscapes: vec![] };
         rom.landscapes = background::read_customs(&rom)?;
         if let Some(block) = added {
-            rom.extras = extra::take(&mut rom, block)?;
+            (rom.extras, rom.moved) = extra::take(&mut rom, block)?;
         }
         // Reject a ROM whose tables are not where we expect them, instead of damaging it.
         for id in 0..rom.tables.tracks {
@@ -223,10 +226,10 @@ impl Rom {
             }
         }
         let own: Vec<_> = tracks.iter().filter(|t| t.0 < self.tables.tracks).copied().collect();
-        self.build(Contents { tracks: &own, arena, skies, extras: &extras, landscapes: &self.landscapes })
+        self.build(Contents { tracks: &own, arena, skies, extras: &extras, moved: &self.moved, landscapes: &self.landscapes })
     }
 
-    pub fn build(&self, Contents { tracks, arena, skies, extras, landscapes }: Contents) -> Result<Vec<u8>, String> {
+    pub fn build(&self, Contents { tracks, arena, skies, extras, moved, landscapes }: Contents) -> Result<Vec<u8>, String> {
         let mut out = self.clone();
         out.landscapes = landscapes.to_vec();
         if self.kind.is_deluxe() {
@@ -260,7 +263,7 @@ impl Rom {
         let bases: Vec<u8> = extras.iter().map(|e| e.base as u8).collect();
         background::write(&mut out, &shown, &bases).map_err(|e| format!("Background: {e}"))?;
         // Last: its hooks call those of the rest.
-        extra::write(&mut out, extras)?;
+        extra::write(&mut out, extras, moved)?;
         out.finish();
         Ok(out.data)
     }

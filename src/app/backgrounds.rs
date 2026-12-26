@@ -58,7 +58,7 @@ pub(super) fn name(t: u8) -> String {
     if let Some(k) = background::custom_index(t) {
         return format!("My background {}", k + 1);
     }
-    if t < 0x10 { theme::name(t).into() } else { format!("Deluxe {}", t / 2 - 7) }
+    theme::name(t).into()
 }
 
 impl Project {

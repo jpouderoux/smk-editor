@@ -143,26 +143,36 @@ pub fn track_list(kind: Kind) -> Vec<(String, Vec<(usize, String)>)> {
         ("Star Cup", v(&[(13, "Koopa Beach 1"), (10, "Choco Island 2"), (12, "Vanilla Lake 1"), (9, "Bowser Castle 3"), (14, "Mario Circuit 4")])),
         ("Special Cup", v(&[(11, "Donut Plains 3"), (6, "Koopa Beach 2"), (8, "Ghost Valley 3"), (4, "Vanilla Lake 2"), (5, "Rainbow Road")])),
     ];
+    // The last cup of the first page of Deluxe, then its second page
+    let more = [
+        ("Deluxe Cup", ["Choco Island 3", "Donut Plains 4", "Ghost Valley 4", "Vanilla Lake 3", "Mario Circuit 5"]),
+        ("Shell Cup", ["Wario Rally 1", "Hazy Cavern 1", "Fiery Volcano 1", "Desert Land 1", "Daisy Garden 1"]),
+        ("Banana Cup", ["Hazy Cavern 2", "Desert Land 2", "Daisy Garden 2", "Poison Swamp 1", "Stormy Jungle 1"]),
+        ("Feather Cup", ["Wario Rally 2", "Daisy Garden 3", "Stormy Jungle 2", "Fiery Volcano 2", "Desert Land 3"]),
+        ("Lightning Cup", ["Fiery Volcano 3", "Poison Swamp 2", "Wario Rally 3", "Stormy Jungle 3", "Hazy Cavern 3"]),
+        ("All-Stars Cup", ["Wario Rally 4", "Desert Land 4", "Hazy Cavern 4", "Poison Swamp 3", "Star Road"]),
+    ];
+    let mut cups: Vec<(&str, Vec<(usize, String)>)> = cups.into();
+    if kind.is_deluxe() {
+        cups.extend(more.iter().enumerate().map(|(c, (cup, l))| (*cup, l.iter().enumerate().map(|(i, n)| (30 + 5 * c + i, n.to_string())).collect())));
+    }
     let mut out: Vec<(String, Vec<(usize, String)>)> = Vec::new();
     if kind.is_deluxe() {
         let order = [22, 23, 20, 21, 24, 25, 26, 27, 28, 29];
         let name = |i: usize| if i == 9 { "Battle Map X".to_string() } else { format!("Battle Map {}", i + 1) };
-        out.push(("Battle".into(), order.iter().enumerate().map(|(i, t)| (*t, name(i))).collect()));
+        out.push(("Battle, page 1".into(), order.iter().enumerate().map(|(i, t)| (*t, name(i))).collect()));
         out.push(("Battle, page 2".into(), (0..10).map(|i| (80 + i, format!("Battle Map {}", i + 11))).collect()));
     } else {
-        out.push(("Battle".into(), v(&[(22, "Battle Course 1"), (23, "Battle Course 2"), (20, "Battle Course 3"), (21, "Battle Course 4")])));
+        out.push(("Battle, page 1".into(), v(&[(22, "Battle Course 1"), (23, "Battle Course 2"), (20, "Battle Course 3"), (21, "Battle Course 4")])));
     }
     let mirror = |l: &[(usize, String)]| l.iter().map(|(i, n)| (i + 60, format!("{n} (mirror)"))).collect::<Vec<_>>();
     for (c, l) in &cups {
         out.push((c.to_string(), l.clone()));
     }
     if kind.is_deluxe() {
-        let new: Vec<_> = (30..60).map(|i| (i, format!("Deluxe track {}", i - 29))).collect();
-        out.push(("Deluxe tracks".into(), new.clone()));
         for (c, l) in &cups {
             out.push((format!("{c} (mirror)"), mirror(l)));
         }
-        out.push(("Deluxe tracks (mirror)".into(), mirror(&new)));
         out.push(("Special".into(), v(&[(120, "Special track 1"), (121, "Special track 2")])));
     }
     out

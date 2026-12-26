@@ -37,7 +37,10 @@ impl Place {
 /// To be done on the ROM given to the emulator; nothing to do for the other places.
 pub fn prepare(rom: &mut [u8], kind: Kind, place: Place) {
     if let Place::Added { index, .. } = place {
-        extra::fill_first_cup(rom, kind, index);
+        extra::fill_first_cup(rom, kind, Some(index));
+    }
+    if let Place::GrandPrix(_) = place {
+        extra::fill_first_cup(rom, kind, None);
     }
     if let Place::GrandPrix(n) | Place::Added { base: n, .. } = place {
         let cup = match kind {

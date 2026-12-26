@@ -20,7 +20,7 @@ The Japanese version, and ROMs saved by Epic Edit, are not supported.
 ## Use
 
 1. Open a ROM: `File > Open ROM`, or drop the file on the window.
-2. Pick a track on the left, or add one: `Add a track`, `Add an arena`.
+2. Pick a track on the left, under `Races` or `Battle`: each cup shows its pages, as the menus of the game do, and the pages you add are beside its own. `Add a track`, `Add an arena` or a click on a free place adds one. Drag a track to another place to move it.
 3. Edit, and click `Test` (F5) to play on the track right away.
 4. `Export ROM`, or `File > Export an IPS patch`. The ROM you opened is never overwritten. To go on later, open the exported ROM (`File > Open again` lists the last ones).
 
@@ -32,7 +32,7 @@ The Japanese version, and ROMs saved by Epic Edit, are not supported.
 - **Ready-made tracks**: ten tracks to play as they are or to change. `All ten` adds two full cups. Three of them come with their own background.
 - **Copy the current track**, if it is a race track.
 
-The card `Added track` gives its name in the menus (16 characters: A-Z, 0-9, space), its place, and the track of the game whose music and moving obstacles it takes. The obstacles can be kept or left out, not moved.
+The card `Track`, on the right, gives its name in the menus (16 characters: A-Z, 0-9, space), and the track of the game whose music and moving obstacles it takes. The obstacles can be kept or left out, not moved.
 
 **Road tool** (D): drag the dots; click beside the road for one more, right click on a dot to remove it. `Draw the track` then draws everything: road, natural borders, scenery, finish line, starts, "?" panels, coins, and the path of the computer karts. `Follow this track` reads the road of the current track, those of the game included. Drawing replaces the whole track; Ctrl+Z brings it back.
 
@@ -44,9 +44,20 @@ The card `Added track` gives its name in the menus (16 characters: A-Z, 0-9, spa
 - **Ready-made arenas**: eight arenas to play as they are or to change.
 - **Copy the current arena**, those of the game included.
 
-The card `Added arena` gives its name (16 characters, 14 in Deluxe) and its place. When the ground has changed, `Place the rescues` finds again where Lakitu puts back a kart that falls. In Deluxe, `Place the gates` spreads those of Gate Rush over the ground, and the point S, in the middle of the map, is the place of the Shine: it must stay on the ground. Both can also be changed by hand (P and G). The players start where the Starts tool puts them.
+The card `Arena`, on the right, gives its name (16 characters, 14 in Deluxe). When the ground has changed, `Place the rescues` finds again where Lakitu puts back a kart that falls. In Deluxe, `Place the gates` spreads those of Gate Rush over the ground, and the point S, in the middle of the map, is the place of the Shine: it must stay on the ground. Both can also be changed by hand (P and G). The players start where the Starts tool puts them.
 
 Deluxe has one more place, at the end of its first page: the dialog puts Koopa Island there. This arena always uses the Koopa Beach scenery and the starts of Battle Map 2, and has its own rescue zones (L).
+
+### Moving and deleting tracks
+
+Every track can change its place in the menus, those of the game included: **drag it** in the list, within a page or to another page or cup, or choose its place in the card `Menu`, on the right. Dropped on another track, the two are exchanged; on a free place, or on the title of a page, it moves there. In the game, the names, the pictures and the best times follow the tracks. In Deluxe, so does the mirror mode. Races stay among the races, and arenas among the arenas.
+
+**Right click** on a track for the rest:
+
+- A track or an arena that you added can be renamed (or F2, for the current one) or deleted. If it was on a page of the game, a track of the game takes the place back.
+- A cup always has five races, and the pages of the game have no empty place. To take out one of their tracks, drop one of yours on it, then right click on it where it went: `Take it out of the menus`. It is not lost: `Add a track` and `Add an arena` can bring it back.
+
+Koopa Island, the mirror tracks and the two special tracks of Deluxe have no other place.
 
 | Key | Tool | |
 |---|---|---|
@@ -61,6 +72,7 @@ Deluxe has one more place, at the end of its first page: the dialog puts Koopa I
 | G | Gates | Gate Rush gates of the arenas added to Deluxe: two sets of 8 to 14 (11 on the first page); Q and E turn them |
 | L | Rescue | arena of the first page of Deluxe: for each zone of deep water, where Lakitu drops the kart |
 | H | | whole map |
+| F2 | Rename | the current track or arena, in the list, if you added it; Enter keeps the name, Esc cancels |
 | F5, Shift+F5 | Test | plays on the track, unsaved changes included: Grand Prix, or time trial |
 
 Right click picks a tile, or deletes an object, an item, a gate or a zone. The wheel zooms, the middle button (or Space) moves the view. The bar under the map shows or hides the items, the grid and the kinds of ground (walls in red, falls in purple, shallow water in light blue).

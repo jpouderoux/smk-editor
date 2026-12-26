@@ -804,7 +804,7 @@ fn one_per_theme(rom: &Rom) -> Vec<usize> {
 }
 
 fn contents<'a>(extras: &'a [smk_core::extra::Extra], arena: Option<&'a Arena>, landscapes: &'a [smk_core::background::Sky]) -> smk_core::rom::Contents<'a> {
-    smk_core::rom::Contents { tracks: &[], arena, skies: &[], extras, landscapes }
+    smk_core::rom::Contents { tracks: &[], arena, skies: &[], extras, moved: &[], landscapes }
 }
 
 #[test]
@@ -1537,4 +1537,193 @@ fn older_roms_are_read() {
         assert!((0..before.len()).all(|i| back[i] == before[i] || (0xffd7..0xffe0).contains(&i)), "{kind:?}");
         assert!(back[before.len()..].iter().skip(8).all(|&b| b == 0), "{kind:?}: something is left");
     }
+}
+
+/// Tracks and arenas moved in the menus, those of the game included
+fn moved_tracks(rom: &Rom) -> (Vec<smk_core::extra::Extra>, Vec<smk_core::extra::Moved>) {
+    use smk_core::extra::{Moved, added_places, own};
+    let kind = rom.kind;
+    let races = added_places(kind, false);
+    let arenas = added_places(kind, true);
+    let mut extras = added_tracks(rom, &one_per_theme(rom)[..3]);
+    extras.extend(new_arenas(rom).into_iter().take(3));
+    let (tracks, fields) = (own(kind, false), own(kind, true));
+    // Races: an exchange, an added track in the place of a track that goes to the additional page, another one that leaves.
+    for (e, slot) in extras.iter_mut().zip([races + 2, races + 7, 4, arenas + 1, arenas + 2, 2]) {
+        e.slot = slot;
+    }
+    let last = tracks.len() - 1;
+    let mut moved = vec![(races, tracks[last]), (races + last, tracks[0]), (6, tracks[2])];
+    // Arenas: the same
+    let last = fields.len() - 1;
+    moved.extend([(arenas, fields[last]), (arenas + last, fields[0]), (1, fields[1])]);
+    (extras, moved.into_iter().map(|(slot, track)| Moved { slot, track }).collect())
+}
+
+#[test]
+fn moved_round_trip() {
+    use smk_core::extra::{Moved, home, own, added_places};
+    for (kind, data) in roms() {
+        let rom = Rom::parse(data).unwrap();
+        for battle in [false, true] {
+            let list = own(kind, battle);
+            assert!(list.iter().all(|&t| rom.is_battle(t) == battle));
+            assert_eq!(home(kind, list[1]), Some(added_places(kind, battle) + 1));
+        }
+        assert_eq!((own(kind, false).len(), own(kind, true).len()), if kind.is_deluxe() { (50, 20) } else { (20, 4) });
+        let (extras, moved) = moved_tracks(&rom);
+        let arena = kind.is_deluxe().then(Arena::koopa_island);
+        let sorted = |mut m: Vec<Moved>| { m.sort_by_key(|m| (m.slot, m.track)); m };
+        for some in [&extras[..], &[]] {
+            // Without the added tracks, what they replaced must not leave a hole. An arena at its place and at the free place
+            // that shows this one is there once.
+            let moved: Vec<Moved> = moved.iter().copied().filter(|m| !some.is_empty() || m.slot != 1).collect();
+            let new = rom.build(smk_core::rom::Contents { moved: &moved, ..contents(some, arena.as_ref(), &[]) }).unwrap();
+            if let Ok(d) = std::env::var("SMK_OUT") { std::fs::write(format!("{d}/moved_{kind:?}_{}.sfc", some.len()), &new).unwrap(); }
+            let again = Rom::parse(new.clone()).unwrap();
+            assert!(again.extras == some);
+            assert_eq!(sorted(again.moved.clone()), sorted(moved.clone()), "{kind:?}");
+            assert!((0..rom.tables.tracks).all(|i| again.track(i).unwrap() == rom.track(i).unwrap()));
+            assert!(again.export(&[], arena.as_ref(), &[]).unwrap() == new, "{kind:?}: not stable");
+            let back = again.build(contents(&[], None, &[])).unwrap();
+            let before = rom.build(contents(&[], None, &[])).unwrap();
+            assert!((0..before.len()).all(|i| back[i] == before[i] || (0xffd7..0xffe0).contains(&i)), "{kind:?}");
+        }
+        // At its own place: nothing to write
+        let still: Vec<_> = own(kind, false).iter().map(|&track| Moved { slot: home(kind, track).unwrap(), track }).collect();
+        assert!(rom.build(smk_core::rom::Contents { moved: &still, ..contents(&[], None, &[]) }).unwrap() == rom.build(contents(&[], None, &[])).unwrap());
+        let twice = [Moved { slot: 3, track: 7 }, Moved { slot: 3, track: 8 }];
+        assert!(rom.build(smk_core::rom::Contents { moved: &twice, ..contents(&[], None, &[]) }).is_err());
+    }
+}
+
+/// Every place is chosen as a player does: the right track is loaded, wherever it was put.
+fn moved_are_played(wanted: Kind) {
+    use smk_core::emulator::{self, Core, pad};
+    use smk_core::extra::{self, Moved, added_places, all_places, own};
+    use smk_core::test_drive::{Place, cross_menus};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(library) = emulator::find() else { return };
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let (extras, moved) = moved_tracks(&rom);
+        let island = kind.is_deluxe().then(Arena::koopa_island);
+        let new = rom.build(smk_core::rom::Contents { moved: &moved, ..contents(&extras, island.as_ref(), &[]) }).unwrap();
+        // Track of the game or added one (from 1) expected at a place
+        let at = |battle: bool, slot: usize| -> (usize, usize) {
+            let first = added_places(kind, battle);
+            let find = |slot: usize| {
+                let added = extras.iter().position(|e| e.slot == slot && rom.is_battle(e.base) == battle).map(|i| (extras[i].base, i + 1));
+                added.or_else(|| moved.iter().find(|m: &&Moved| m.slot == slot && rom.is_battle(m.track) == battle).map(|m| (m.track, 0)))
+            };
+            let page = if battle { extra::arena_rows(kind) } else { first };
+            let shown = if slot < first { first + slot % page } else { slot };
+            find(slot).or_else(|| find(shown)).unwrap_or_else(|| (own(kind, battle)[shown - first], 0))
+        };
+        let level = |t: (usize, usize)| if t.1 > 0 { extras[t.1 - 1].level.clone() } else { rom.track(t.0).unwrap() };
+        let now = |core: &Core| (core.peek(0x124) as usize, core.peek(0x9da) as usize);
+        let map_is = |core: &Core, l: &level::Level, what: &str| {
+            assert_eq!(core.peek(0x126), l.theme, "{what}: theme");
+            let wrong = l.with_items(&rom).iter().enumerate().filter(|(i, t)| core.peek(0x1_0000 + i) != **t).count();
+            assert!(wrong < 64, "{what}: {wrong} tiles differ");
+        };
+        // Races, in a Grand Prix: the cup and the race are put in memory, the game does the rest.
+        let place = Place::GrandPrix(7);
+        let mut core = Core::start(&library, new.clone()).unwrap();
+        cross_menus(&mut core, kind, place, &|| true).unwrap();
+        let menu = core.save().unwrap();
+        let first = added_places(kind, false);
+        for slot in 0..all_places(kind, false) {
+            let (page, cell) = if slot < first { (1, slot) } else { (0, slot - first) };
+            for mirror in [false, true].into_iter().take(if kind.is_deluxe() { 2 } else { 1 }) {
+                let changed = extras.iter().any(|e| e.slot == slot) || moved.iter().any(|m| m.slot == slot);
+                if mirror && !changed && slot % 7 != 0 { continue; }
+                let what = format!("{kind:?} {}{}", extra::place_name(kind, slot), if mirror { ", mirror" } else { "" });
+                assert!(core.restore(&menu));
+                (0..4).for_each(|_| core.run([pad::B, 0], false));
+                let mut done = false;
+                for i in 0..700 {
+                    if i < 150 {
+                        core.poke(0x150, (cell / 5) as u8);
+                        core.poke(0x152, (cell % 5) as u8);
+                        core.poke(0x9db, page);
+                        if kind.is_deluxe() { core.poke(0xb22, mirror as u8); }
+                    }
+                    core.run([0, 0], false);
+                    if i > 150 && core.peek(0x36) == 2 { done = true; break; }
+                }
+                assert!(done, "{what}: no race");
+                let mut t = at(false, slot);
+                if mirror && t.1 == 0 { t.0 = rom.data[0xc_02a9 + 50 + own(kind, false).iter().position(|o| *o == t.0).unwrap()] as usize; }
+                assert_eq!(now(&core), t, "{what}");
+                if changed { map_is(&core, &level(t), &what); }
+            }
+        }
+        core.take_sound();
+        drop(core);
+        // Arenas, with the pad
+        let run = |core: &mut Core, pads: [u16; 2], n: usize| (0..n).for_each(|_| core.run(pads, false));
+        let press = |core: &mut Core, key: u16| { run(core, [key, 0], 4); run(core, [0, 0], 60); core.take_sound(); };
+        let mut core = Core::start(&library, new).unwrap();
+        run(&mut core, [0, 0], 702);
+        for k in if kind.is_deluxe() { "BDBDDBBDDBB..BbBb..." } else { "BDBDDBB..BbBb..." }.chars() {
+            let pads = match k { 'B' => [pad::B, 0], 'b' => [0, pad::B], 'D' => [pad::DOWN, 0], _ => [0, 0] };
+            run(&mut core, pads, 4);
+            run(&mut core, [0, 0], if k == '.' { 96 } else { 70 });
+        }
+        assert_eq!(core.peek(0x36), 22);
+        // The second page of the game and all its arenas
+        if kind.is_deluxe() { core.poke(0xb58, 0xff); core.poke(0xb59, 0xff); }
+        let menu = core.save().unwrap();
+        let (first, rows) = (added_places(kind, true), extra::arena_rows(kind));
+        let own_pages = own(kind, true).len() / rows;
+        for slot in (first..all_places(kind, true)).chain(0..2 * rows.min(4)) {
+            let what = format!("{kind:?} {}", extra::arena_place_name(kind, slot));
+            let turns = if slot < first { own_pages + slot / rows } else { (slot - first) / rows };
+            let row = if slot < first { slot % rows } else { (slot - first) % rows };
+            if slot < first && slot / rows > extras.iter().chain([]).filter(|e| rom.is_battle(e.base) && e.slot < first).map(|e| e.slot / rows).max().unwrap() { continue; }
+            assert!(core.restore(&menu));
+            (0..turns).for_each(|_| press(&mut core, pad::R));
+            (0..if kind.is_deluxe() { row % 5 } else { row }).for_each(|_| press(&mut core, pad::DOWN));
+            if kind.is_deluxe() && row >= 5 { press(&mut core, pad::RIGHT); }
+            press(&mut core, pad::B);
+            run(&mut core, [0, 0], 120);
+            let t = at(true, slot);
+            assert_eq!(now(&core), t, "{what}");
+            // Yes, then the battle
+            press(&mut core, pad::B);
+            for i in 0..900 {
+                core.run([0, 0], false);
+                if i > 100 && core.peek(0x36) == 14 { break; }
+            }
+            assert_eq!((core.peek(0x36), now(&core)), (14, t), "{what}: in battle");
+            map_is(&core, &level(t), &what);
+        }
+        if island.is_some() {
+            // Koopa Island is still the eleventh.
+            assert!(core.restore(&menu));
+            press(&mut core, pad::RIGHT);
+            (0..5).for_each(|_| press(&mut core, pad::DOWN));
+            press(&mut core, pad::B);
+            run(&mut core, [0, 0], 120);
+            assert_eq!((now(&core), core.peek(0xbee)), ((23, 0), 0x49), "{kind:?}: Koopa Island");
+        }
+    }
+}
+
+#[test]
+fn moved_original_us() {
+    moved_are_played(Kind::OriginalUs);
+}
+#[test]
+fn moved_original_eu() {
+    moved_are_played(Kind::OriginalEu);
+}
+#[test]
+fn moved_deluxe_us() {
+    moved_are_played(Kind::DeluxeUs);
+}
+#[test]
+fn moved_deluxe_eu() {
+    moved_are_played(Kind::DeluxeEu);
 }

@@ -2,6 +2,7 @@
 use super::*;
 use smk_core::circuit::{self, Plan};
 use smk_core::extra::{self, Extra, Info};
+use smk_core::menus::Menu;
 use smk_core::route::{Route, Starts};
 use smk_core::{background, battle, gallery};
 use std::rc::Rc;
@@ -9,7 +10,151 @@ use std::rc::Rc;
 /// Kinds of ground for the road, and around it
 pub(super) type Grounds = Rc<(Vec<u8>, Vec<u8>)>;
 
+/// A cup with its pages, or a page of arenas, as in the menus of the game
+pub(super) struct Section {
+    pub title: String,
+    pub pages: Vec<Page>,
+}
+pub(super) struct Page {
+    /// In its section
+    pub title: String,
+    /// Alone, out of the list
+    pub full: String,
+    pub cards: Vec<Card>,
+}
+pub(super) struct Card {
+    /// `None`: free place, where one can be added
+    pub track: Option<(Id, String)>,
+    /// Place in the menus. `None` if nothing else can be put there
+    pub slot: Option<usize>,
+}
+
+impl Card {
+    fn fixed(id: Id, name: String) -> Card {
+        Card { track: Some((id, name)), slot: None }
+    }
+    pub(super) fn id(&self) -> Option<Id> {
+        self.track.as_ref().map(|t| t.0)
+    }
+}
+impl Page {
+    pub(super) fn has(&self, id: Id) -> bool {
+        self.cards.iter().any(|c| c.id() == Some(id))
+    }
+    /// Tracks that are not in the game
+    pub(super) fn additions(&self) -> usize {
+        self.cards.iter().filter(|c| c.id().is_some_and(|i| !matches!(i, Id::Track(_)))).count()
+    }
+    pub(super) fn count(&self) -> usize {
+        self.cards.iter().filter(|c| c.track.is_some()).count()
+    }
+}
+
+/// The races, then the arenas, at their places in the menus
+pub(super) fn menus(rom: &Rom) -> [Menu<Id>; 2] {
+    [false, true].map(|battle| {
+        let moved = rom.moved.iter().filter(|m| rom.is_battle(m.track) == battle).map(|m| (m.slot, Id::Track(m.track)));
+        let added = rom.extras.iter().enumerate().filter(|e| rom.is_battle(e.1.base) == battle).map(|(k, e)| (e.slot, Id::Added(k)));
+        let own = extra::own(rom.kind, battle).into_iter().map(Id::Track).collect();
+        Menu::new(own, extra::added_places(rom.kind, battle), moved.chain(added))
+    })
+}
+
 impl Project {
+    /// The races or the arenas in the order of the menus: in each cup, the page of the game, then the added one.
+    pub(super) fn sections(&self, battle: bool) -> Vec<Section> {
+        let kind = self.rom.kind;
+        let menu = self.menu(battle);
+        let first = extra::added_places(kind, battle);
+        let rows = if battle { extra::arena_rows(kind) } else { extra::CUP };
+        let cards = |from: usize| -> Vec<Card> { (from..from + rows).map(|s| Card { track: menu.get(s).map(|id| (id, self.title(id))), slot: Some(s) }).collect() };
+        // The pages for the additions are shown once there is something to move there.
+        let extended = menu.entries().any(|(s, id)| s < first || !matches!(id, Id::Track(_)));
+        let mut out: Vec<Section> = vec![];
+        if battle {
+            for from in (first..extra::all_places(kind, true)).step_by(rows) {
+                let (page, cards) = (extra::arena_page(kind, from), cards(from));
+                let title = format!("Page {page}");
+                out.push(Section { title: title.clone(), pages: vec![Page { title, full: format!("Battle, page {page}"), cards }] });
+            }
+            // Koopa Island ends the first page.
+            if self.docs.contains_key(&Id::Arena) {
+                out[0].pages[0].cards.push(Card::fixed(Id::Arena, self.title(Id::Arena)));
+            }
+            // One page after the last one used
+            let used = menu.entries().filter(|e| e.0 < first).map(|e| e.0 / rows + 1).max().unwrap_or(0);
+            for from in (0..first).step_by(rows).take(if extended { used + 1 } else { 0 }) {
+                let (page, mut cards) = (extra::arena_page(kind, from), cards(from));
+                // One free place is enough to add an arena: a page has up to ten.
+                let mut free = 0;
+                cards.retain(|c| c.track.is_some() || { free += 1; free == 1 });
+                let title = format!("Page {page}");
+                out.push(Section { title: title.clone(), pages: vec![Page { title, full: format!("Battle, page {page}"), cards }] });
+            }
+            return out;
+        }
+        for from in (first..extra::all_places(kind, false)).step_by(rows) {
+            let (cup, page) = extra::cup(kind, from);
+            let named = |title: String, cards| Page { full: format!("{cup}, {}", title.to_lowercase()), title, cards };
+            let mut pages = vec![named(format!("Page {page}"), cards(from))];
+            if extended && from - first < first {
+                pages.push(named(format!("Page {}", extra::first_page(kind)), cards(from - first)));
+            }
+            // The mirror tracks are the same cups in another mode. The added tracks have none.
+            if kind.is_deluxe() {
+                let mirror = pages[0].cards.iter().filter_map(|c| if let Some((Id::Track(n), name)) = &c.track { Some(Card::fixed(Id::Track(n + 60), name.clone())) } else { None });
+                let mirror = named("Mirror".into(), mirror.collect());
+                pages.push(mirror);
+            }
+            out.push(Section { title: cup.into(), pages });
+        }
+        if let Some((name, list)) = self.tracks.last().filter(|g| g.0 == "Special") {
+            let cards = list.iter().map(|(n, name)| Card::fixed(Id::Track(*n), name.clone())).collect();
+            out.push(Section { title: name.clone(), pages: vec![Page { title: "Page 1".into(), full: name.clone(), cards }] });
+        }
+        out
+    }
+    /// Longest name of a track or an arena that is not in the game
+    pub(super) fn name_max(&self, id: Id) -> usize {
+        if id == Id::Arena { arena::NAME_MAX } else { extra::name_max(self.rom.kind, self.is_added_arena(id)) }
+    }
+    /// The mirror tracks, the special ones and Koopa Island have their place.
+    pub(super) fn can_be_placed(&self, id: Id) -> bool {
+        self.menu_of(id).place(id).is_some() || self.menu_of(id).home(id).is_some()
+    }
+    pub(super) fn menu(&self, battle: bool) -> &Menu<Id> {
+        &self.menus[battle as usize]
+    }
+    /// The menu where this track is, or can be
+    pub(super) fn menu_of(&self, id: Id) -> &Menu<Id> {
+        self.menu(!self.is_race(id))
+    }
+    pub(super) fn place_name(&self, battle: bool, slot: usize) -> String {
+        if battle { extra::arena_place_name(self.rom.kind, slot) } else { extra::place_name(self.rom.kind, slot) }
+    }
+    /// Put a track at a place of the menus; that of this place takes the old one. Says what was done.
+    pub(super) fn move_track(&mut self, id: Id, slot: usize) -> Result<String, &'static str> {
+        let battle = !self.is_race(id);
+        let menu = &mut self.menus[battle as usize];
+        if !menu.can_move(id, slot) {
+            let stuck = menu.place(id).is_some_and(|s| s != slot) && menu.get(slot).is_none();
+            return if stuck { Err(if battle { "The pages of the game have no empty place: drop it on another arena to exchange them." } else { "A cup always has five races: drop it on another track to exchange them." }) } else { Err("") };
+        }
+        let other = menu.move_to(id, slot);
+        Ok(match other {
+            Some(o) => format!("{} and {} exchanged", self.title(id), self.title(o)),
+            None => format!("{} moved: {}", self.title(id), self.place_name(battle, slot)),
+        })
+    }
+    /// Cup or page of a track
+    pub(super) fn page_of(&self, id: Id) -> Option<String> {
+        self.sections(!self.is_race(id)).into_iter().flat_map(|s| s.pages).find(|p| p.has(id)).map(|p| p.full).or_else(|| Some("Out of the menus".into()))
+    }
+    /// First race or arena of the game
+    pub(super) fn first(&self, battle: bool) -> Id {
+        Id::Track(self.tracks.iter().find(|g| self.rom.is_battle(g.1[0].0) == battle).unwrap_or(&self.tracks[0]).1[0].0)
+    }
+
     /// Track of the game that this one is, or uses
     pub(super) fn base(&self, id: Id) -> Option<usize> {
         match id {
@@ -23,7 +168,7 @@ impl Project {
     }
     pub(super) fn added(&self) -> Vec<Id> {
         let mut out: Vec<Id> = self.docs.keys().copied().filter(|i| matches!(i, Id::Added(_))).collect();
-        out.sort_by_key(|i| self.info(*i).map(|e| e.slot));
+        out.sort_by_key(|i| self.menu_of(*i).place(*i));
         out
     }
     pub(super) fn info(&self, id: Id) -> Option<Info> {
@@ -38,9 +183,15 @@ impl Project {
         id == Id::Arena || self.rom.kind.is_deluxe() && self.is_added_arena(id)
     }
     fn free(&self, arenas: bool) -> Vec<usize> {
-        let used: Vec<usize> = self.added().into_iter().filter(|i| self.is_added_arena(*i) == arenas).filter_map(|i| self.info(i)).map(|e| e.slot).collect();
-        let all = if arenas { extra::arena_places(self.rom.kind) } else { extra::places(self.rom.kind) };
-        (0..all).filter(|s| !used.contains(s)).collect()
+        if self.added().len() >= extra::ADDED_MAX {
+            return vec![];
+        }
+        let mut free = self.menu(arenas).free();
+        // The place that was clicked goes first.
+        if let Some(k) = self.wanted.and_then(|w| free.iter().position(|s| *s == w)) {
+            free[..=k].rotate_right(1);
+        }
+        free
     }
     pub(super) fn free_places(&self) -> Vec<usize> {
         self.free(false)
@@ -48,18 +199,22 @@ impl Project {
     /// Put an arena in the first free place of the battle menu, whatever its own one is.
     pub(super) fn add_arena(&mut self, arena: Extra) -> Option<Id> {
         let slot = *self.free(true).first()?;
+        self.wanted = None;
         let id = Id::Added(self.next_added);
         self.next_added += 1;
         let name = self.new_name(&arena.name, extra::name_max(self.rom.kind, true));
-        self.docs.insert(id, Doc::added(Extra { slot, name, ..arena }, false));
+        self.docs.insert(id, Doc::added(Extra { name, ..arena }, false));
+        self.menus[1].put(slot, id);
         Some(id)
     }
     /// Put a track in the first free place; its number, or `None` if the menus are full.
     pub(super) fn add_track(&mut self, name: &str, level: Level, base: usize, obstacles: bool) -> Option<Id> {
         let slot = *self.free_places().first()?;
+        self.wanted = None;
         let id = Id::Added(self.next_added);
         self.next_added += 1;
         self.docs.insert(id, Doc::added(Extra { name: name.into(), slot, base, obstacles, level, gates: Default::default() }, false));
+        self.menus[0].put(slot, id);
         Some(id)
     }
     /// A name that no added track has
@@ -140,7 +295,7 @@ impl App {
         let free = p.free_places().len();
         let themes: Vec<u8> = (0..p.rom.tables.themes as u8).map(|n| 2 * n).filter(|&t| t != circuit::RAINBOW && gallery::base(&p.rom, t).is_some()).collect();
         let copy = p.is_race(current).then(|| p.title(current));
-        let (mut close, mut road, mut models, mut twin) = (false, None, vec![], false);
+        let (mut close, mut road, mut models, mut twin, mut back) = (false, None, vec![], false, None);
         let small = |t: &str| RichText::new(t).size(12.5).color(MUTED);
         let head = |ui: &mut egui::Ui, sign: &str, t: &str| {
             ui.add_space(8.0);
@@ -178,12 +333,17 @@ impl App {
                     head(ui, icon::COPY, "A copy");
                     twin = ui.add(egui::Button::new(format!("Copy {title}")).min_size(vec2(0.0, 30.0))).clicked();
                 }
+                back = Self::returning(ui, p, false);
             });
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Cancel").clicked());
         });
         close |= m.should_close();
-        if let Some(t) = road {
+        if let Some(id) = back {
+            close = true;
+            self.bring_back(id);
+            self.go(id, ctx);
+        } else if let Some(t) = road {
             close = true;
             if let Err(e) = self.new_road(t, ctx) {
                 self.error = Some(e);
@@ -217,7 +377,7 @@ impl App {
         // The eleventh entry of the first page
         let island = kind.is_deluxe() && !p.docs.contains_key(&Id::Arena);
         let error = p.arena_error.clone();
-        let (mut close, mut models, mut twin, mut first) = (false, vec![], false, false);
+        let (mut close, mut models, mut twin, mut first, mut back) = (false, vec![], false, false, None);
         let small = |t: &str| RichText::new(t).size(12.5).color(MUTED);
         let head = |ui: &mut egui::Ui, sign: &str, t: &str| {
             ui.add_space(8.0);
@@ -254,6 +414,7 @@ impl App {
                     head(ui, icon::COPY, "A copy");
                     twin = ui.add(egui::Button::new(format!("Copy {title}")).min_size(vec2(0.0, 30.0))).clicked();
                 }
+                back = Self::returning(ui, p, true);
             });
             if island {
                 head(ui, icon::ISLAND, "On the first page of the game");
@@ -265,7 +426,11 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Cancel").clicked());
         });
         close |= m.should_close();
-        if !models.is_empty() {
+        if let Some(id) = back {
+            close = true;
+            self.bring_back(id);
+            self.go(id, ctx);
+        } else if !models.is_empty() {
             close = true;
             self.start_arenas(models, ctx);
         } else if first {
@@ -301,7 +466,7 @@ impl App {
             }
             Id::Added(_) => {}
         }
-        let name = p.title(self.current).replace("(new arena)", "");
+        let name = p.title(self.current);
         p.add_arena(Extra { name, slot: 0, base, obstacles: false, level, gates }).ok_or_else(|| "All the places are taken.".into())
     }
 
@@ -439,17 +604,6 @@ impl App {
         if r.lost_focus() {
             doc.end();
         }
-        ui.label(small(if battle { "Place in the battle menu" } else { "Place in the added cups" }));
-        let places = if battle { extra::arena_places(kind) } else { extra::places(kind) };
-        let place_name = |s: usize| if battle { extra::arena_place_name(kind, s) } else { extra::place_name(s) };
-        let others: Vec<(usize, Id)> = p.added().into_iter().filter(|i| *i != id && p.is_added_arena(*i) == battle).filter_map(|i| Some((p.info(i)?.slot, i))).collect();
-        let mut slot = info.slot;
-        egui::ComboBox::from_id_salt("place").width(ui.available_width()).selected_text(place_name(slot)).height(320.0).show_ui(ui, |ui| {
-            for s in 0..places {
-                let taken = others.iter().find(|o| o.0 == s).map_or(String::new(), |o| format!("  (swap with {})", p.docs[&o.1].now.name));
-                ui.selectable_value(&mut slot, s, format!("{}{taken}", place_name(s)));
-            }
-        });
         let level = p.docs[&id].now.level.theme;
         let bases: Vec<(usize, String)> = (0..p.rom.tables.tracks).filter(|&n| !p.rom.is_battle(n) && p.rom.data[p.rom.tables.track_themes + n] == level).map(|n| (n, p.title(Id::Track(n)))).collect();
         let (mut base, mut obstacles) = (info.base, info.obstacles);
@@ -462,21 +616,24 @@ impl App {
             });
             ui.checkbox(&mut obstacles, "Keep its obstacles").on_hover_text("Pipes, moles, piranha plants, Thwomps... at the same places as on that track. Without them, only what you draw is there.");
         }
-        let new = Info { slot, base, obstacles };
+        let menu = p.menu(battle);
+        let added_page = menu.place(id).is_some_and(|s| !menu.is_own(s));
+        let new = Info { base, obstacles };
         if new != info {
-            if let Some((_, other)) = others.iter().find(|o| o.0 == slot) {
-                p.docs.get_mut(other).unwrap().edit(|a| if let Some(e) = &mut a.extra { e.slot = info.slot });
-            }
             p.docs.get_mut(&id).unwrap().edit(|a| a.extra = Some(new));
         }
         if battle {
-            ui.label(small(gallery::where_to_battle(kind)));
+            if added_page {
+                ui.label(small(gallery::where_to_battle(kind)));
+            }
             self.rescue_button(ui);
             if kind.is_deluxe() {
                 self.gates_button(ui);
             }
         } else {
-            ui.label(small(gallery::where_to_play(kind)));
+            if added_page {
+                ui.label(small(gallery::where_to_play(kind)));
+            }
             ui.label(small("The game does not keep the best times of the added tracks."));
         }
         if ui.button(format!("{}  Delete this {}", icon::TRASH, if battle { "arena" } else { "track" })).clicked() {
@@ -484,19 +641,175 @@ impl App {
         }
     }
 
+    /// Place of the current track in the menus, and what can be done with it.
+    pub(super) fn place_options(&mut self, ui: &mut egui::Ui) {
+        let id = self.current;
+        let Some(p) = &self.project else { return };
+        let battle = !p.is_race(id);
+        let menu = p.menu(battle);
+        let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
+        let Some(slot) = menu.place(id) else {
+            ui.label(small("It is in no menu of the game."));
+            if ui.add_enabled(!menu.free().is_empty(), egui::Button::new(format!("{}  Put it back in the menus", icon::ARROW_U_UP_LEFT))).clicked() {
+                self.bring_back(id);
+            }
+            return;
+        };
+        ui.label(small("Place in the menus"));
+        let mut new = slot;
+        egui::ComboBox::from_id_salt("place").width(ui.available_width()).selected_text(p.place_name(battle, slot)).height(320.0).show_ui(ui, |ui| {
+            let (first, all) = (extra::added_places(p.rom.kind, battle), extra::all_places(p.rom.kind, battle));
+            // In the order of the pages
+            for s in (first..all).chain(0..first).filter(|s| *s == slot || menu.can_move(id, *s)) {
+                let taken = menu.get(s).filter(|_| s != slot).map_or(String::new(), |o| format!("  (exchange with {})", p.title(o)));
+                ui.selectable_value(&mut new, s, format!("{}{taken}", p.place_name(battle, s)));
+            }
+        });
+        ui.label(small("You can also drag it in the list."));
+        if new != slot {
+            self.do_move(id, new);
+        } else if let (Id::Track(_), true) = (id, menu.can_remove(id)) {
+            if ui.button(format!("{}  Take it out of the menus", icon::TRASH)).on_hover_text("Nothing is lost: it stays in the list of what can be added.").clicked() {
+                self.take_out(id);
+            }
+        }
+    }
+
+    /// Type the name of the current track on its card, in the list.
+    pub(super) fn start_rename(&mut self) {
+        let id = self.current;
+        let Some(p) = &self.project else { return };
+        if let Id::Track(_) = id {
+            self.status = "Only the tracks and arenas that you added can be renamed.".into();
+            return;
+        }
+        self.battles = !p.is_race(id);
+        self.search.clear();
+        self.reveal = true;
+        self.renaming = Some(Renaming { id, text: p.title(id), started: false });
+    }
+
+    pub(super) fn do_move(&mut self, id: Id, slot: usize) {
+        let Some(p) = &mut self.project else { return };
+        match p.move_track(id, slot) {
+            Ok(done) => self.status = done,
+            Err(why) if !why.is_empty() => self.status = why.into(),
+            Err(_) => {}
+        }
+        self.reveal |= id == self.current;
+    }
+    /// A track of the game leaves the menus.
+    pub(super) fn take_out(&mut self, id: Id) {
+        let Some(p) = &mut self.project else { return };
+        let battle = !p.is_race(id);
+        p.menus[battle as usize].remove(id);
+        self.status = format!("{} is out of the menus. To bring it back: {}", p.title(id), if battle { "Add an arena" } else { "Add a track" });
+    }
+    /// The opposite, at the first free place
+    pub(super) fn bring_back(&mut self, id: Id) {
+        let Some(p) = &mut self.project else { return };
+        let battle = !p.is_race(id);
+        if let Some(&slot) = p.free(battle).first() {
+            p.wanted = None;
+            p.menus[battle as usize].put(slot, id);
+            self.status = format!("{} is back: {}", p.title(id), p.place_name(battle, slot));
+            self.reveal |= id == self.current;
+        }
+    }
+    /// Tracks of the game that can be brought back, in the dialogs that add one
+    fn returning(ui: &mut egui::Ui, p: &Project, battle: bool) -> Option<Id> {
+        let out = p.menu(battle).out();
+        if out.is_empty() {
+            return None;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("{}  Out of the menus", icon::ARROW_U_UP_LEFT)).font(look::bold(15.0)).color(Color32::WHITE));
+        let mut chosen = None;
+        egui::ScrollArea::vertical().max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for id in out {
+                    if ui.add(egui::Button::new(p.title(id)).min_size(vec2(126.0, 30.0))).clicked() {
+                        chosen = Some(id);
+                    }
+                }
+            });
+        });
+        chosen
+    }
+
     pub(super) fn remove_track(&mut self, id: Id, ctx: &egui::Context) {
         let Some(p) = &self.project else { return };
-        let next = p.added().into_iter().find(|i| *i != id).unwrap_or(Id::Track(p.tracks[0].1[0].0));
+        let battle = p.is_added_arena(id);
+        let next = p.added().into_iter().find(|i| *i != id && p.is_added_arena(*i) == battle).unwrap_or(p.first(battle));
         if self.current == id {
             self.go(next, ctx);
         }
         if let Some(p) = &mut self.project {
+            let back = p.menus[battle as usize].remove(id);
+            self.status = format!("{} deleted{}", p.title(id), back.map_or(String::new(), |b| format!(": {} takes its place", p.title(b))));
             p.docs.remove(&id);
             p.thumbs.remove(&id);
         }
         // What was being computed for it is lost.
         if self.job.as_ref().is_some_and(|j| j.id == id) {
             self.job = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Moves and removals, as they come back from the ROM that is built
+    #[test]
+    fn moves_are_exported() {
+        let Ok(dir) = std::env::var("SMK_ROMS") else { return };
+        for name in ["us", "eu", "dx_us", "dx_eu"] {
+            let path = PathBuf::from(format!("{dir}/{name}.sfc"));
+            if !path.exists() { continue; }
+            let mut p = Project::open(&path).unwrap();
+            let kind = p.rom.kind;
+            let (first, arenas) = (extra::added_places(kind, false), extra::added_places(kind, true));
+            assert!(!p.is_modified());
+            let (own, fields) = (extra::own(kind, false), extra::own(kind, true));
+            let new = |p: &mut Project, name: &str| p.add_track(name, p.rom.track(own[0]).unwrap(), own[0], true).unwrap();
+            let (a, b) = (new(&mut p, "ONE"), new(&mut p, "TWO"));
+            assert!(p.move_track(Id::Track(own[4]), 9).is_err());
+            p.move_track(a, first + 3).unwrap();
+            p.move_track(b, 7).unwrap();
+            p.move_track(Id::Track(own[0]), first + 1).unwrap();
+            p.move_track(Id::Track(fields[0]), arenas + 3).unwrap();
+            // Out of the additional page, where the exchange put it
+            assert_eq!(p.menu(false).place(Id::Track(own[3])), Some(0));
+            p.menus[0].remove(Id::Track(own[3]));
+            assert!(p.is_modified());
+            let places = |p: &Project, id: Id| p.title(id);
+            let list = |p: &Project| -> Vec<Vec<(usize, String)>> { p.menus.iter().map(|m| m.entries().map(|(s, id)| (s, places(p, id))).collect()).collect() };
+            let before = list(&p);
+            let rom = Rom::parse(p.build(None).unwrap()).unwrap();
+            let out = std::env::temp_dir().join(format!("smk_moves_{}_{name}.sfc", std::process::id()));
+            std::fs::write(&out, &rom.original).unwrap();
+            let mut q = Project::open(&out);
+            std::fs::remove_file(&out).unwrap();
+            let q = q.as_mut().unwrap();
+            assert_eq!(list(q), before, "{name}");
+            assert!(!q.is_modified());
+            assert_eq!(q.menu(false).out(), [Id::Track(own[3])]);
+            // To test a track, the others do not matter.
+            let one = Rom::parse(q.build(Some((Id::Added(0), 0))).unwrap()).unwrap();
+            assert!(one.moved.is_empty() && one.extras.len() == 1);
+            // All back
+            let deleted: Vec<Id> = q.added();
+            for id in deleted {
+                q.menus[0].remove(id);
+                q.docs.remove(&id);
+            }
+            q.move_track(Id::Track(own[0]), first).unwrap();
+            q.move_track(Id::Track(fields[0]), arenas).unwrap();
+            assert!(!q.menu(false).is_changed() && !q.menu(true).is_changed(), "{name}");
+            let clean = Rom::parse(q.build(None).unwrap()).unwrap();
+            assert!(clean.moved.is_empty() && clean.extras.is_empty());
         }
     }
 }

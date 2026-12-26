@@ -24,7 +24,16 @@ pub fn name(id: u8) -> &'static str {
         0x0a => "Koopa Beach",
         0x0c => "Bowser Castle",
         0x0e => "Rainbow Road",
-        _ => "Deluxe theme",
+        // Deluxe, as its menu of cups calls them
+        0x10 => "Hazy Cavern",
+        0x12 => "Daisy Garden",
+        0x14 => "Desert Land",
+        0x16 => "Wario Rally",
+        0x18 => "Poison Swamp",
+        0x1a => "Stormy Jungle",
+        0x1c => "Fiery Volcano",
+        0x1e => "Star Road",
+        _ => "Special",
     }
 }
 

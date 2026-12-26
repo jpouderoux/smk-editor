@@ -166,7 +166,7 @@ impl Doc {
         Doc { history: History::new(now, true), is_arena: false }
     }
     pub fn added(e: Extra, in_rom: bool) -> Doc {
-        let info = Info { slot: e.slot, base: e.base, obstacles: e.obstacles };
+        let info = Info { base: e.base, obstacles: e.obstacles };
         let now = Arena { name: e.name, level: e.level, gates: e.gates, zones: vec![], extra: Some(info), road: None };
         Doc { history: History::new(now, in_rom), is_arena: false }
     }

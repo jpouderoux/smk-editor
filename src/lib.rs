@@ -12,6 +12,7 @@ pub mod coast;
 pub mod codec;
 pub mod doc;
 pub mod level;
+pub mod menus;
 pub mod rom;
 pub mod route;
 pub mod theme;

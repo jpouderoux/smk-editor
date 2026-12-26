@@ -10,6 +10,7 @@ mod tracks;
 use self::backgrounds::{SkyEditor, Strip};
 use self::play::Play;
 use self::race::Grab;
+use self::tracks::{Page, Section};
 use crate::cli;
 use crate::ui::{self as look, ACCENT, BAD, CARD, GOOD, LINE, MUTED, ON_ACCENT, PANEL, RAISED, TEXT, WARN};
 use egui::{Align, Align2, Color32, ColorImage, FontId, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2};
@@ -20,8 +21,9 @@ use smk_core::battle;
 use smk_core::borders::{Borders, Lessons};
 use smk_core::coast::{self, Coast};
 use smk_core::doc::{Doc, History, Stamp, Symmetry, span};
-use smk_core::extra::{self, Extra};
+use smk_core::extra::{self, Extra, Moved};
 use smk_core::level::{self, Issue, Level, SIZE, Severity};
+use smk_core::menus::Menu;
 use smk_core::rom::{Contents, Rom};
 use smk_core::elements::{Element, Kit};
 use smk_core::route;
@@ -113,6 +115,21 @@ enum Ask {
     About,
 }
 
+/// What was done with a card of the list
+enum Deed {
+    Move(Id, usize),
+    TakeOut(Id),
+    Rename(Id),
+}
+
+/// Name typed on a card of the list
+struct Renaming {
+    id: Id,
+    text: String,
+    /// The field had the keyboard.
+    started: bool,
+}
+
 struct Skin {
     theme: Theme,
     /// The 256 tiles, 16 per row.
@@ -142,10 +159,15 @@ struct Project {
     /// Small pictures of the track list, with the revision they show.
     thumbs: HashMap<Id, (u64, TextureHandle)>,
     arena_in_rom: bool,
+    /// Places in the menus: the races, the arenas; the same as they are in the ROM
+    menus: [Menu<Id>; 2],
+    menus_in_rom: [Menu<Id>; 2],
     /// Added tracks and landscapes that the ROM holds
     added_in_rom: BTreeSet<Id>,
     skies_in_rom: BTreeSet<u8>,
     next_added: usize,
+    /// Place chosen for the next addition
+    wanted: Option<usize>,
     /// Kinds of ground for the roads, by theme
     grounds: HashMap<u8, tracks::Grounds>,
     /// Added landscapes as the ROM in memory has them
@@ -179,7 +201,7 @@ impl Project {
             Err(e) => arena_error = Some(e),
         }
         let arena_in_rom = !docs.is_empty();
-        let tracks = level::track_list(rom.kind);
+        let list = level::track_list(rom.kind);
         for (k, e) in rom.extras.iter().enumerate() {
             theme::load(&rom, e.level.theme, e.level.background)?;
             docs.insert(Id::Added(k), Doc::added(e.clone(), true));
@@ -191,7 +213,8 @@ impl Project {
         let skies: BTreeMap<u8, History<Sky>> = rom.landscapes.iter().enumerate().map(|(k, s)| (background::custom(k), History::new(s.clone(), true))).collect();
         let added_in_rom = docs.keys().copied().filter(|i| matches!(i, Id::Added(_))).collect();
         let (skies_in_rom, next_added) = (skies.keys().copied().collect(), rom.extras.len());
-        Ok(Project { added_in_rom, skies_in_rom, next_added, grounds: HashMap::new(), synced: HashMap::new(), path: path.into(), rom, tracks, codes: codes.into_iter().collect(), docs, skins: HashMap::new(), skies, kits: HashMap::new(), strips: HashMap::new(), backgrounds, thumbs: HashMap::new(), arena_in_rom, arena_error })
+        let menus = tracks::menus(&rom);
+        Ok(Project { menus_in_rom: menus.clone(), menus, added_in_rom, skies_in_rom, next_added, wanted: None, grounds: HashMap::new(), synced: HashMap::new(), path: path.into(), rom, tracks: list, codes: codes.into_iter().collect(), docs, skins: HashMap::new(), skies, kits: HashMap::new(), strips: HashMap::new(), backgrounds, thumbs: HashMap::new(), arena_in_rom, arena_error })
     }
 
     fn load(&mut self, id: Id, ctx: &egui::Context) -> Result<(), String> {
@@ -249,13 +272,13 @@ impl Project {
 
     fn title(&self, id: Id) -> String {
         match id {
-            Id::Arena => format!("{} (new arena)", self.docs.get(&id).map_or("", |d| d.now.name.trim())),
+            Id::Arena => self.docs.get(&id).map_or(String::new(), |d| d.now.name.trim().into()),
             Id::Added(_) => self.docs.get(&id).map_or(String::new(), |d| d.now.name.trim().into()),
             Id::Track(n) => self.tracks.iter().flat_map(|g| &g.1).find(|t| t.0 == n).map_or(String::new(), |t| t.1.clone()),
         }
     }
     fn is_modified(&self) -> bool {
-        self.docs.values().any(|d| d.is_modified()) || self.skies.values().any(|s| s.is_modified()) || self.arena_in_rom != self.docs.contains_key(&Id::Arena) || self.added_in_rom != self.added().into_iter().collect() || self.skies_in_rom != self.own_skies().into_iter().collect()
+        self.docs.values().any(|d| d.is_modified()) || self.skies.values().any(|s| s.is_modified()) || self.arena_in_rom != self.docs.contains_key(&Id::Arena) || self.added_in_rom != self.added().into_iter().collect() || self.skies_in_rom != self.own_skies().into_iter().collect() || self.menus != self.menus_in_rom
     }
     fn check(&self, id: Id) -> Vec<Issue> {
         let doc = &self.docs[&id];
@@ -265,11 +288,8 @@ impl Project {
         if smk_core::background::clash(&self.rom, level.theme, level.background).unwrap_or(false) {
             out.push(Issue::warning("The ground needs some colours of this background: it will not look quite the same in the game. Test the track to see it.", None));
         }
-        if let Some(e) = doc.now.extra {
+        if doc.now.extra.is_some() {
             out.extend(extra::check_name(&doc.now.name).err().map(|e| Issue::error(capital(&e), None)));
-            if self.added().iter().any(|i| *i != id && self.is_race(*i) == self.is_race(id) && self.info(*i).is_some_and(|o| o.slot == e.slot)) {
-                out.push(Issue::error("Another added track has the same place in the menus", None));
-            }
         }
         let Some(n) = self.base(id).filter(|_| !self.is_added_arena(id)) else { return out };
         out.extend(route::check(level, &th));
@@ -322,12 +342,16 @@ impl Project {
             }
         }
         let tracks: Vec<_> = docs.iter().filter_map(|(id, d)| if let Id::Track(n) = id { Some((*n, &d.level)) } else { None }).collect();
-        let extras: Vec<Extra> = docs.values().filter_map(|d| {
+        // One track to test: at the first place, all the others being those of the game.
+        let extras: Vec<Extra> = docs.iter().filter_map(|(id, d)| {
             let e = d.extra?;
-            Some(Extra { name: d.name.clone(), slot: e.slot, base: e.base, obstacles: e.obstacles, level: d.level.clone(), gates: d.gates.clone() })
+            let slot = if only.is_some() { 0 } else { self.menu_of(*id).place(*id)? };
+            Some(Extra { name: d.name.clone(), slot, base: e.base, obstacles: e.obstacles, level: d.level.clone(), gates: d.gates.clone() })
         }).collect();
+        let places = self.menus.iter().filter(|_| only.is_none()).flat_map(|m| m.entries());
+        let moved: Vec<_> = places.filter_map(|(slot, id)| if let Id::Track(track) = id { Some(Moved { slot, track }) } else { None }).collect();
         let skies: Vec<_> = self.skies.iter().filter(|s| background::custom_index(*s.0).is_none()).map(|(t, s)| (*t, &s.now)).collect();
-        self.rom.build(Contents { tracks: &tracks, arena: docs.get(&Id::Arena), skies: &skies, extras: &extras, landscapes: &landscapes })
+        self.rom.build(Contents { tracks: &tracks, arena: docs.get(&Id::Arena), skies: &skies, extras: &extras, moved: &moved, landscapes: &landscapes })
     }
 }
 
@@ -392,6 +416,11 @@ pub struct App {
     status: String,
     toast: Option<(String, f64)>,
     search: String,
+    /// The list shows the arenas, not the races.
+    battles: bool,
+    /// Bring the current track into view in the list.
+    reveal: bool,
+    renaming: Option<Renaming>,
     /// ROMs opened before, the last one first
     recent: Vec<PathBuf>,
     quit: bool,
@@ -459,6 +488,9 @@ impl App {
             status: String::new(),
             toast: None,
             search: String::new(),
+            battles: false,
+            reveal: false,
+            renaming: None,
             quit: false,
             smoke: smoke.then_some(0),
         };
@@ -472,7 +504,7 @@ impl App {
         match Project::open(path) {
             Ok(p) => {
                 self.status = format!("{} opened", p.rom.kind.label());
-                let first = if let Some(id) = p.added().first() { *id } else if p.docs.contains_key(&Id::Arena) { Id::Arena } else { Id::Track(p.tracks[0].1[0].0) };
+                let first = if let Some(id) = p.added().first() { *id } else if p.docs.contains_key(&Id::Arena) { Id::Arena } else { p.first(false) };
                 self.error = p.arena_error.clone();
                 self.project = Some(p);
                 self.job = None;
@@ -495,6 +527,9 @@ impl App {
             return;
         }
         self.current = id;
+        self.renaming = None;
+        self.battles = !p.is_race(id);
+        self.reveal = true;
         self.sky.theme = p.docs[&id].now.level.background;
         self.picked = None;
         self.selection = None;
@@ -579,6 +614,7 @@ impl App {
                 p.arena_in_rom = p.docs.contains_key(&Id::Arena);
                 p.added_in_rom = p.added().into_iter().collect();
                 p.skies_in_rom = p.own_skies().into_iter().collect();
+                p.menus_in_rom = p.menus.clone();
                 self.status = format!("{} written", out.file_name().unwrap_or_default().to_string_lossy());
             }
             Err(e) => self.error = Some(e),
@@ -708,6 +744,10 @@ impl App {
     // ---- interface
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Before the field loses the keyboard, which keeps the name
+        if self.renaming.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.renaming = None;
+        }
         if ctx.wants_keyboard_input() || self.ask.is_some() || self.error.is_some() {
             return;
         }
@@ -733,6 +773,9 @@ impl App {
         }
         if self.tab == Tab::Backgrounds {
             return;
+        }
+        if hit(Modifiers::NONE, Key::F2) {
+            self.start_rename();
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.copy_selection();
@@ -880,7 +923,7 @@ impl App {
                         ui.painter().layout_job(job)
                     };
                     let name = line(title, look::title_font(18.0), Color32::WHITE);
-                    let sub = line(format!("{}  ·  {theme}", p.rom.kind.label()), FontId::proportional(11.5), MUTED);
+                    let sub = line(format!("{}  ·  {theme}", p.page_of(self.current).unwrap_or_default()), FontId::proportional(11.5), MUTED);
                     ui.painter().galley(pos2(room.left() + 12.0, room.center().y - 19.0), name, TEXT);
                     ui.painter().galley(pos2(room.left() + 12.0, room.center().y + 3.0), sub, TEXT);
                 });
@@ -948,115 +991,168 @@ impl App {
 
     fn track_panel(&mut self, ctx: &egui::Context) {
         let mut next = None;
+        let mut deed = None;
         let current = self.current;
         let Some(p) = &mut self.project else { return };
+        // Card that is dragged in the list
+        let dragged = egui::DragAndDrop::payload::<Id>(ctx).map(|i| *i);
         let frame = Frame::new().fill(PANEL).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 0 });
         egui::SidePanel::left("tracks").exact_width(262.0).resizable(false).show_separator_line(false).frame(frame).show(ctx, |ui| {
             let search = egui::TextEdit::singleline(&mut self.search).hint_text(format!("{}  Search a track", icon::MAGNIFYING_GLASS));
             ui.add(search.desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
             let find = self.search.trim().to_lowercase();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let added: Vec<(Id, String)> = p.added().into_iter().map(|i| (i, p.title(i))).filter(|t| find.is_empty() || t.1.to_lowercase().contains(&find)).collect();
-                let (races, arenas): (Vec<_>, Vec<_>) = added.iter().cloned().partition(|t| p.is_race(t.0));
-                for (title, list, what, help, ask) in [
-                    ("Added tracks", races, "Add a track", "One more track in the game, in its own cups. The others stay as they are.", Ask::AddTrack),
-                    ("Added arenas", arenas, "Add an arena", "One more arena in the battle menu, on its own pages. The others stay as they are.", Ask::AddArena),
-                ] {
-                    if !find.is_empty() && list.is_empty() {
-                        continue;
+            // A search goes through the races and the arenas.
+            if find.is_empty() {
+                Frame::new().fill(look::BG).corner_radius(10).inner_margin(3).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 2.0) / 2.0;
+                        for (battle, sign, name) in [(false, icon::FLAG_CHECKERED, "Races"), (true, icon::SWORD, "Battle")] {
+                            let on = self.battles == battle;
+                            let text = RichText::new(format!("{sign}  {name}")).size(13.5).color(if on { ON_ACCENT } else { TEXT });
+                            let b = egui::Button::new(text).fill(if on { ACCENT } else { Color32::TRANSPARENT }).min_size(vec2(width, 28.0));
+                            if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.battles = battle;
+                            }
+                        }
+                    });
+                });
+            }
+            let (what, help, ask) = if self.battles {
+                ("Add an arena", "One more arena in the battle menu, on a page after those of the game. The others stay as they are.", Ask::AddArena)
+            } else {
+                ("Add a track", "One more race track, in a cup after those of the game. The others stay as they are.", Ask::AddTrack)
+            };
+            let ready = self.job.is_none();
+            if find.is_empty() {
+                egui::TopBottomPanel::bottom("add").show_separator_line(false).frame(Frame::new().inner_margin(Margin::symmetric(0, 10))).show_inside(ui, |ui| {
+                    let b = look::wide(ui, ready, look::primary(icon::PLUS, what));
+                    if look::tip(b, what, "", help).clicked() {
+                        p.wanted = None;
+                        self.ask = Some(ask.clone());
                     }
-                    if !list.is_empty() {
+                });
+            }
+            egui::ScrollArea::vertical().id_salt((self.battles, find.is_empty())).auto_shrink(false).show(ui, |ui| {
+                let mut sections = p.sections(self.battles);
+                if !find.is_empty() {
+                    // One section for each page that has something
+                    let all = [p.sections(false), p.sections(true)].into_iter().flatten().flat_map(|s| s.pages);
+                    sections = all.filter_map(|mut page| {
+                        page.cards.retain(|c| c.track.as_ref().is_some_and(|(_, name)| format!("{} {name}", page.full).to_lowercase().contains(&find)));
+                        (!page.cards.is_empty()).then(|| Section { title: page.full.clone(), pages: vec![page] })
+                    }).collect();
+                }
+                if sections.is_empty() {
+                    ui.label(RichText::new("No track with this name.").color(MUTED));
+                }
+                let reveal = self.reveal && find.is_empty();
+                let mut cards = |ui: &mut egui::Ui, page: &Page| {
+                    for pair in page.cards.chunks(2) {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).font(look::title_font(15.5)).color(Color32::WHITE));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(list.len().to_string()).size(12.0).color(MUTED)));
-                        });
-                    }
-                    for pair in list.chunks(2) {
-                        ui.horizontal(|ui| {
-                            for (id, name) in pair {
-                                if track_card(ui, p, *id, name, current) {
-                                    next = Some(*id);
+                            for card in pair {
+                                let slot = card.slot.filter(|_| find.is_empty());
+                                let r = if let Some((id, name)) = &card.track {
+                                    let r = track_card(ui, p, *id, name, current, slot.is_some(), &mut self.renaming);
+                                    if reveal && *id == current {
+                                        ui.scroll_to_rect(r.rect.expand(10.0), None);
+                                        self.reveal = false;
+                                    }
+                                    if r.clicked() {
+                                        next = Some(*id);
+                                    }
+                                    if slot.is_some() {
+                                        r.dnd_set_drag_payload(*id);
+                                    }
+                                    if card.slot.is_some() || *id == Id::Arena {
+                                        r.context_menu(|ui| card_menu(ui, p, *id, &mut deed, &mut self.ask));
+                                    }
+                                    r
+                                } else {
+                                    let r = free_card(ui, ready);
+                                    if r.clicked() {
+                                        p.wanted = card.slot;
+                                        self.ask = Some(ask.clone());
+                                    }
+                                    r
+                                };
+                                if let (Some(slot), Some(id)) = (slot, dragged)
+                                    && card.id() != Some(id)
+                                    && r.contains_pointer()
+                                {
+                                    let fits = p.menu_of(id).can_move(id, slot);
+                                    ui.painter().rect_stroke(r.rect, 11.0, Stroke::new(3.0, if fits { ACCENT } else { BAD }), StrokeKind::Inside);
+                                    ui.ctx().set_cursor_icon(if fits { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NotAllowed });
+                                    if r.dnd_release_payload::<Id>().is_some() {
+                                        deed = Some(Deed::Move(id, slot));
+                                    }
                                 }
                             }
                         });
                     }
-                    if find.is_empty() {
-                        let b = look::wide(ui, self.job.is_none(), look::primary(icon::PLUS, what));
-                        if look::tip(b, what, "", help).clicked() {
-                            self.ask = Some(ask);
-                        }
+                };
+                // On the title of a page: at its first free place
+                let mut dropped = None;
+                let mut drop_on = |r: &egui::Response, page: &Page| {
+                    if let Some(id) = r.dnd_release_payload::<Id>()
+                        && let Some(slot) = page.cards.iter().filter(|c| c.track.is_none()).find_map(|c| c.slot)
+                    {
+                        dropped = Some(Deed::Move(*id, slot));
                     }
-                    ui.add_space(4.0);
-                }
-                if p.rom.kind.is_deluxe() && find.is_empty() {
-                    if let Some(d) = p.docs.get(&Id::Arena) {
-                        let (name, modified) = (d.now.name.clone(), d.is_modified());
-                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::click());
-                        let on = current == Id::Arena;
-                        ui.painter().rect(rect, 12.0, if r.hovered() { RAISED } else { CARD }, outline(on), StrokeKind::Inside);
-                        let pic = Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::splat(60.0));
-                        if let Some(t) = p.thumbnail(Id::Arena, ctx) {
-                            egui::Image::new((t, pic.size())).corner_radius(8).paint_at(ui, pic);
-                        }
-                        ui.painter().text(rect.min + vec2(80.0, 16.0), Align2::LEFT_TOP, &name, look::title_font(16.0), Color32::WHITE);
-                        ui.painter().text(rect.min + vec2(80.0, 40.0), Align2::LEFT_TOP, "On the first page of the menu", FontId::proportional(12.0), MUTED);
-                        if modified {
-                            ui.painter().circle_filled(rect.right_top() + vec2(-14.0, 14.0), 4.0, ACCENT);
-                        }
-                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            next = Some(Id::Arena);
-                        }
-                        let bin = Rect::from_center_size(rect.right_bottom() - Vec2::splat(20.0), Vec2::splat(26.0));
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bin));
-                        let b = look::icon_button(&mut child, icon::TRASH, "Remove the arena", false, true, 26.0);
-                        if look::tip(b, "Remove the arena", "", "The battle menu goes back to its original entries.").clicked() {
-                            self.ask = Some(Ask::RemoveArena);
-                        }
-                    }
-                    ui.add_space(4.0);
-                }
-                let mut none = added.is_empty();
-                for (i, (group, tracks)) in p.tracks.clone().iter().enumerate() {
-                    let shown: Vec<_> = tracks.iter().filter(|t| find.is_empty() || format!("{group} {}", t.1).to_lowercase().contains(&find)).collect();
-                    if shown.is_empty() {
+                };
+                for (i, s) in sections.iter().enumerate() {
+                    if !find.is_empty() {
+                        fold_line(ui, &s.title, true, false, s.pages[0].additions(), s.pages[0].count());
+                        cards(ui, &s.pages[0]);
                         continue;
                     }
-                    none = false;
-                    let key = ui.make_persistent_id((p.rom.kind.label(), group));
-                    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, key, i == 0);
-                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                    let color = if r.hovered() { Color32::WHITE } else { TEXT };
-                    let caret = if state.is_open() || !find.is_empty() { icon::CARET_DOWN } else { icon::CARET_RIGHT };
-                    let line = |x: f32| rect.left_center() + vec2(x, 0.0);
-                    ui.painter().text(line(2.0), Align2::LEFT_CENTER, caret, FontId::proportional(13.0), MUTED);
-                    ui.painter().text(line(22.0), Align2::LEFT_CENTER, group, look::title_font(15.5), color);
-                    ui.painter().text(rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, shown.len(), FontId::proportional(12.0), MUTED);
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        state.toggle(ui);
-                    }
-                    let mut body = |ui: &mut egui::Ui| {
-                        for pair in shown.chunks(2) {
-                            ui.horizontal(|ui| {
-                                for (n, name) in pair {
-                                    if track_card(ui, p, Id::Track(*n), name.trim_end_matches(" (mirror)"), current) {
-                                        next = Some(Id::Track(*n));
-                                    }
-                                }
-                            });
+                    let added = s.pages.iter().map(Page::additions).sum();
+                    let count = s.pages.iter().map(Page::count).sum();
+                    let holds = s.pages.iter().any(|p| p.has(current));
+                    let r = fold(ui, (self.battles, &s.title), &s.title, false, added, count, i == 0 || added > 0, reveal && holds, |ui| {
+                        if let [page] = &s.pages[..] {
+                            cards(ui, page);
+                            return;
                         }
-                    };
-                    if find.is_empty() {
-                        state.show_body_unindented(ui, body);
-                    } else {
-                        body(ui);
+                        for page in &s.pages {
+                            let open = page.title != "Mirror";
+                            let r = fold(ui, &page.full, &page.title, true, page.additions(), page.count(), open && page.count() > 0, reveal && page.has(current), |ui| cards(ui, page));
+                            drop_on(&r, page);
+                        }
+                    });
+                    if let [page] = &s.pages[..] {
+                        drop_on(&r, page);
                     }
                 }
-                if none {
-                    ui.label(RichText::new("No track with this name.").color(MUTED));
+                deed = deed.take().or(dropped);
+                if let (Some(_), Some(at)) = (dragged, ui.ctx().pointer_latest_pos()) {
+                    let list = ui.clip_rect();
+                    let push = (list.top() + 50.0 - at.y).max(0.0) - (at.y - list.bottom() + 50.0).max(0.0);
+                    if push != 0.0 && list.x_range().contains(at.x) {
+                        ui.scroll_with_delta_animation(vec2(0.0, push.clamp(-50.0, 50.0) * 0.3), egui::style::ScrollAnimation::none());
+                    }
+                    ui.ctx().request_repaint();
                 }
                 ui.add_space(12.0);
             });
         });
+        if let (Some(id), Some(at)) = (dragged, ctx.pointer_latest_pos()) {
+            let g = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dragged")));
+            let rect = Rect::from_center_size(at + vec2(26.0, 30.0), Vec2::splat(76.0));
+            g.rect_filled(rect.expand(4.0), 9.0, ACCENT);
+            if let Some(t) = p.thumbnail(id, ctx) {
+                g.image(t, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        }
+        match deed {
+            Some(Deed::Move(id, slot)) => self.do_move(id, slot),
+            Some(Deed::TakeOut(id)) => self.take_out(id),
+            Some(Deed::Rename(id)) => {
+                self.go(id, ctx);
+                self.start_rename();
+            }
+            None => {}
+        }
         if let Some(id) = next {
             self.go(id, ctx);
         }
@@ -1088,8 +1184,12 @@ impl App {
                 }
                 if matches!(self.current, Id::Added(_)) {
                     let race = self.project.as_ref().is_some_and(|p| p.is_race(self.current));
-                    let (sign, title) = if race { (icon::FLAG_BANNER, "Added track") } else { (icon::ISLAND, "Added arena") };
+                    let (sign, title) = if race { (icon::FLAG_BANNER, "Track") } else { (icon::ISLAND, "Arena") };
                     look::card(ui, sign, title, |ui| self.extra_options(ui));
+                }
+                let placed = self.project.as_ref().is_some_and(|p| p.can_be_placed(self.current));
+                if placed {
+                    look::card(ui, icon::LIST_NUMBERS, "Menu", |ui| self.place_options(ui));
                 }
                 look::card(ui, icon::MOUNTAINS, "Background", |ui| self.background_options(ui));
                 self.issue_list(ui);
@@ -1345,7 +1445,10 @@ impl App {
         if r.lost_focus() {
             doc.end();
         }
-        ui.label(RichText::new("P1 and P2 are the starts, those of Battle Map 2: move them there. S is the centre.").size(12.0).color(MUTED));
+        ui.label(RichText::new("Last place of the first page of the battle menu.\n\nP1 and P2 are the starts, those of Battle Map 2: move them there. S is the centre.").size(12.0).color(MUTED));
+        if ui.button(format!("{}  Delete this arena", icon::TRASH)).clicked() {
+            self.ask = Some(Ask::RemoveArena);
+        }
     }
 
     fn issue_list(&mut self, ui: &mut egui::Ui) {
@@ -2086,7 +2189,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Ask::RemoveArena => {
-                    let first = self.project.as_ref().map(|p| Id::Track(p.tracks[0].1[0].0));
+                    let first = self.project.as_ref().map(|p| p.first(true));
                     if self.current == Id::Arena
                         && let Some(id) = first
                     {
@@ -2153,26 +2256,140 @@ fn gauge(ui: &mut egui::Ui, n: usize, max: usize) {
 }
 
 /// Track of the list: picture and name. Returns true when clicked.
-fn track_card(ui: &mut egui::Ui, p: &mut Project, id: Id, name: &str, current: Id) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(115.0, 138.0), Sense::click());
+fn track_card(ui: &mut egui::Ui, p: &mut Project, id: Id, name: &str, current: Id, movable: bool, renaming: &mut Option<Renaming>) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(115.0, 138.0), if movable { Sense::click_and_drag() } else { Sense::click() });
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, id == current, name));
-    if !ui.is_rect_visible(rect) {
-        return r.clicked();
+    let mut typed = renaming.as_mut().filter(|n| n.id == id);
+    if typed.is_none() && !ui.is_rect_visible(rect) {
+        return r;
     }
     ui.painter().rect(rect, 11.0, if r.hovered() { RAISED } else { CARD }, outline(id == current), StrokeKind::Inside);
     let pic = Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::splat(103.0));
     if let Some(t) = p.thumbnail(id, ui.ctx()) {
         egui::Image::new((t, pic.size())).corner_radius(7).paint_at(ui, pic);
     }
-    let color = if id == current { ACCENT } else { TEXT };
-    let mut job = egui::text::LayoutJob::simple_singleline(name.into(), FontId::proportional(12.0), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(103.0);
-    let text = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - 25.0), text, color);
+    let mut done = false;
+    if let Some(n) = &mut typed {
+        let field = Rect::from_min_max(pos2(rect.left() + 4.0, rect.bottom() - 29.0), rect.max - Vec2::splat(4.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
+        let edit = egui::TextEdit::singleline(&mut n.text).char_limit(p.name_max(id)).font(FontId::proportional(12.0)).desired_width(field.width() - 8.0).margin(Margin::symmetric(4, 4));
+        let mut out = edit.show(&mut child);
+        if out.response.changed() {
+            n.text = tracks::clean_name(&n.text);
+        }
+        if !n.started {
+            n.started = true;
+            out.response.request_focus();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n.text.chars().count()));
+            out.state.cursor.set_char_range(Some(all));
+            out.state.store(ui.ctx(), out.response.id);
+        } else if out.response.lost_focus() {
+            done = true;
+            // Nothing typed: the name stays.
+            let text = n.text.trim();
+            if !text.is_empty()
+                && text != name
+                && let Some(d) = p.docs.get_mut(&id)
+            {
+                d.edit(|a| a.name = text.into());
+            }
+        }
+    } else {
+        let color = if id == current { ACCENT } else { TEXT };
+        let mut job = egui::text::LayoutJob::simple_singleline(name.into(), FontId::proportional(12.0), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(103.0);
+        let text = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - 25.0), text, color);
+    }
+    if done {
+        *renaming = None;
+    }
     if p.docs.get(&id).is_some_and(|d| d.is_modified()) {
         ui.painter().circle(pic.right_top() + vec2(-8.0, 8.0), 5.0, ACCENT, Stroke::new(1.5, ON_ACCENT));
     }
-    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Right click on a track of the list
+fn card_menu(ui: &mut egui::Ui, p: &Project, id: Id, deed: &mut Option<Deed>, ask: &mut Option<Ask>) {
+    let menu = p.menu_of(id);
+    if !matches!(id, Id::Track(_)) && ui.add(egui::Button::new(format!("{}  Rename", icon::PENCIL_SIMPLE)).shortcut_text("F2")).clicked() {
+        *deed = Some(Deed::Rename(id));
+    }
+    if let Some(home) = menu.home(id)
+        && menu.can_move(id, home)
+        && ui.button(format!("{}  Back to its own place", icon::ARROW_U_UP_LEFT)).clicked()
+    {
+        *deed = Some(Deed::Move(id, home));
+    }
+    let delete = |ui: &mut egui::Ui, t: &str| ui.button(format!("{}  {t}", icon::TRASH)).clicked();
+    match id {
+        Id::Arena => if delete(ui, "Delete") { *ask = Some(Ask::RemoveArena) },
+        Id::Added(_) => if delete(ui, "Delete") { *ask = Some(Ask::RemoveTrack(id)) },
+        Id::Track(_) if menu.can_remove(id) => if delete(ui, "Take it out of the menus") { *deed = Some(Deed::TakeOut(id)) },
+        Id::Track(_) => {
+            let why = if p.is_race(id) { "A cup always has five races. To take this one out, drop one of your tracks on it." } else { "The pages of the game have no empty place. To take this arena out, drop one of yours on it." };
+            ui.set_max_width(230.0);
+            ui.label(RichText::new(why).size(12.0).color(MUTED));
+        }
+    }
+}
+
+/// Title of a section of the list, or of a page in it
+fn fold_line(ui: &mut egui::Ui, title: &str, open: bool, inner: bool, added: usize, count: usize) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if inner { 24.0 } else { 30.0 }), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    let color = if r.hovered() { Color32::WHITE } else if inner { MUTED } else { TEXT };
+    let (x, font) = if inner { (12.0, look::bold(13.0)) } else { (2.0, look::title_font(15.5)) };
+    let at = |x: f32| rect.left_center() + vec2(x, 0.0);
+    ui.painter().text(at(x), Align2::LEFT_CENTER, if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }, FontId::proportional(if inner { 11.0 } else { 13.0 }), MUTED);
+    ui.painter().text(at(x + if inner { 17.0 } else { 20.0 }), Align2::LEFT_CENTER, title, font, color);
+    let total = ui.painter().text(rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), MUTED);
+    if added > 0 {
+        let text = if added == count { "added".into() } else { format!("{added} added  /") };
+        ui.painter().text(total.left_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, text, FontId::proportional(11.5), ACCENT);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The same with its contents, shown or not. `show`: open it now.
+#[allow(clippy::too_many_arguments)]
+fn fold(ui: &mut egui::Ui, id: impl std::hash::Hash, title: &str, inner: bool, added: usize, count: usize, open: bool, show: bool, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let id = ui.make_persistent_id(id);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    if show {
+        state.set_open(true);
+    }
+    let r = fold_line(ui, title, state.is_open(), inner, added, count);
+    if r.clicked() {
+        state.toggle(ui);
+    }
+    // Something dragged that stays on the title opens it.
+    let since = id.with("since");
+    if r.dnd_hover_payload::<Id>().is_some() {
+        let now = ui.input(|i| i.time);
+        let start = ui.data_mut(|d| *d.get_temp_mut_or(since, now));
+        if now - start > 0.5 {
+            state.set_open(true);
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<f64>(since));
+    }
+    state.show_body_unindented(ui, body);
+    r
+}
+
+/// Free place of a cup or of a page of arenas.
+fn free_card(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(115.0, 138.0), if enabled { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Free place"));
+    let color = if r.hovered() && enabled { ACCENT } else { MUTED.gamma_multiply(0.6) };
+    let edge = rect.shrink(1.0);
+    let points = [edge.left_top(), edge.right_top(), edge.right_bottom(), edge.left_bottom(), edge.left_top()];
+    ui.painter().extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, color), 5.0, 4.0));
+    ui.painter().text(rect.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, icon::PLUS, FontId::proportional(24.0), color);
+    ui.painter().text(rect.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Free place", FontId::proportional(12.0), color);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Add one here")
 }
 
 fn tile_uv(t: u8) -> Rect {

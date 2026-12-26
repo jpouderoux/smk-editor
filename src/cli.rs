@@ -95,7 +95,7 @@ fn new_tracks(path: &str, out: &str) -> Result<(), String> {
     let (mut extras, landscapes) = gallery::all(&rom)?;
     extras.extend(rom.extras.iter().cloned());
     let arena = rom.arena()?;
-    let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, landscapes: &landscapes })?;
+    let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, moved: &rom.moved, landscapes: &landscapes })?;
     save(path.as_ref(), &rom, new, out.as_ref())?;
     println!("{}", gallery::where_to_play(rom.kind));
     Ok(())
@@ -108,7 +108,7 @@ fn new_arenas(path: &str, out: &str) -> Result<(), String> {
     }
     let (extras, landscapes) = battle::all(&rom)?;
     let arena = rom.arena()?;
-    let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, landscapes: &landscapes })?;
+    let new = rom.build(Contents { tracks: &[], arena: arena.as_ref(), skies: &[], extras: &extras, moved: &rom.moved, landscapes: &landscapes })?;
     save(path.as_ref(), &rom, new, out.as_ref())?;
     println!("{}", gallery::where_to_battle(rom.kind));
     Ok(())
