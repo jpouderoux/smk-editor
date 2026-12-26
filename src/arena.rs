@@ -57,6 +57,10 @@ pub struct Arena {
     /// The game picks one of the two sets.
     pub gates: [Vec<Gate>; 2],
     pub zones: Vec<Zone>,
+    /// For a track added to the game
+    pub extra: Option<crate::extra::Info>,
+    /// Road being drawn: it only lives in the editor
+    pub road: Option<crate::circuit::Plan>,
 }
 
 impl Arena {
@@ -86,6 +90,8 @@ impl Arena {
                 z(32, 44, 32, 20, (81, 102)), z(0, 44, 32, 20, (46, 102)), z(0, 32, 20, 12, (25, 81)), z(0, 20, 20, 12, (25, 46)),
                 z(20, 20, 24, 24, (64, 64)),
             ],
+            extra: None,
+            road: None,
         }
     }
 }
@@ -132,7 +138,7 @@ pub fn read(rom: &Rom) -> Result<Option<Arena>, String> {
         10..=35 => (b'A' + c - 10) as char,
         _ => ' ',
     });
-    Ok(Some(Arena { name: name.collect(), level: Level { theme: BEACH, background: background::read(rom, background::ARENA).unwrap_or(BEACH), map, items, route: Route::arena() }, gates, zones }))
+    Ok(Some(Arena { name: name.collect(), level: Level { theme: BEACH, background: background::read(rom, background::ARENA).unwrap_or(BEACH), map, items, route: Route::arena() }, gates, zones, extra: None, road: None }))
 }
 
 /// Install, replace or remove the arena.

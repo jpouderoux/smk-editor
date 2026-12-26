@@ -1,6 +1,7 @@
 //! An open track or arena, its edits and their history.
 use crate::arena::Arena;
 use crate::elements::{self, Element};
+use crate::extra::{Extra, Info};
 use crate::level::{Item, Level, SIZE};
 
 const N: i32 = SIZE as i32;
@@ -86,6 +87,9 @@ impl<T: Clone + PartialEq> History<T> {
     pub fn is_modified(&self) -> bool {
         self.saved.as_ref() != Some(&self.now)
     }
+    pub fn saved(&self) -> Option<&T> {
+        self.saved.as_ref()
+    }
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.now.clone());
     }
@@ -158,8 +162,13 @@ impl std::ops::DerefMut for Doc {
 
 impl Doc {
     pub fn track(level: Level) -> Doc {
-        let now = Arena { name: String::new(), level, gates: [vec![], vec![]], zones: vec![] };
+        let now = Arena { name: String::new(), level, gates: [vec![], vec![]], zones: vec![], extra: None, road: None };
         Doc { history: History::new(now, true), is_arena: false }
+    }
+    pub fn added(e: Extra, in_rom: bool) -> Doc {
+        let info = Info { slot: e.slot, base: e.base, obstacles: e.obstacles };
+        let now = Arena { name: e.name, level: e.level, gates: [vec![], vec![]], zones: vec![], extra: Some(info), road: None };
+        Doc { history: History::new(now, in_rom), is_arena: false }
     }
     pub fn arena(a: Arena, in_rom: bool) -> Doc {
         Doc { history: History::new(a, in_rom), is_arena: true }

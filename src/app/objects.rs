@@ -37,7 +37,7 @@ impl App {
 
     /// Battles always have their items: only races are run in time trial.
     fn on_a_race(&self) -> bool {
-        self.project.as_ref().is_some_and(|p| matches!(self.current, Id::Track(n) if !p.rom.is_battle(n)))
+        self.project.as_ref().is_some_and(|p| p.is_race(self.current))
     }
 
     pub(super) fn object_options(&mut self, ui: &mut egui::Ui) {

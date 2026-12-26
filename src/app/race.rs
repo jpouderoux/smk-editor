@@ -1,6 +1,6 @@
 //! Path of the computer karts, starts and finish line, on the map.
 use super::*;
-use smk_core::route::{Area, Finish, MAX_AREAS, Shape, Starts};
+use smk_core::route::{Area, Finish, MAX_AREAS, Route, Shape, Starts};
 
 /// Measured in the game: about 1.5, 2, 2.4 and more than 2.5 pixels per frame in 50cc.
 const SPEEDS: [(&str, &str, Color32); 4] = [
@@ -39,6 +39,14 @@ fn moved(f: Finish, d: Vec2) -> Finish {
     let y = line / 16 - (f.line as i32 / 16 - f.y as i32);
     let x = f.x as i32 + (d.x / 16.0).round() as i32;
     Finish { line: line as u16, x: x.clamp(0, 64 - f.w as i32) as u8, y: y.clamp(0, 64 - f.h as i32) as u8, ..f }
+}
+
+impl Project {
+    /// Route of a track of the game before any change
+    fn original(&self, id: Id) -> Option<Route> {
+        let Id::Track(n) = id else { return None };
+        self.rom.track(n).ok().map(|l| l.route)
+    }
 }
 
 impl App {
@@ -217,9 +225,8 @@ impl App {
     pub(super) fn path_options(&mut self, ui: &mut egui::Ui) {
         let picked = self.picked;
         let Some(p) = &mut self.project else { return };
-        let Id::Track(id) = self.current else { return };
-        let battle = p.rom.is_battle(id);
-        let original = p.rom.track(id).ok().map(|l| l.route.areas);
+        let battle = !p.is_race(self.current);
+        let original = p.original(self.current).map(|r| r.areas);
         let doc = p.docs.get_mut(&self.current).unwrap();
         let count = doc.now.level.route.areas.len();
         gauge(ui, count, MAX_AREAS);
@@ -342,13 +349,13 @@ impl App {
 
     pub(super) fn start_options(&mut self, ui: &mut egui::Ui) {
         let Some(p) = &mut self.project else { return };
-        let Id::Track(id) = self.current else { return };
-        let original = p.rom.track(id).ok().map(|l| l.route);
+        let battle = !p.is_race(self.current);
+        let original = p.original(self.current);
         let doc = p.docs.get_mut(&self.current).unwrap();
         let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
-        if p.rom.is_battle(id) {
+        if battle {
             ui.label(small("Drag P1 and P2. P1 faces up, P2 faces down."));
-            if id == arena::TRACK && p.rom.kind.is_deluxe() {
+            if self.current == Id::Track(arena::TRACK) && p.rom.kind.is_deluxe() {
                 ui.label(small("The additional arena starts at the same places."));
             }
         } else {

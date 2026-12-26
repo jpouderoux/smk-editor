@@ -1,6 +1,7 @@
 //! Landscapes: their choice for a track, and the "Backgrounds" tab where they are drawn.
 use super::*;
-use smk_core::background::{Cell, HEIGHT, Layer, ROWS, WIDTH};
+use smk_core::background::{Cell, HEIGHT, Layer, ROWS, WIDTH, snes};
+use smk_core::gallery;
 
 /// Cells used as a brush.
 #[derive(Clone, PartialEq)]
@@ -31,12 +32,14 @@ pub(super) struct SkyEditor {
     stroke: Option<(Layer, Gesture)>,
     picking: Option<(i32, i32)>,
     /// The tiles with the current colours.
-    sheet: Option<((u8, Layer, u8), TextureHandle)>,
+    sheet: Option<((u8, Layer, u8, u64), TextureHandle)>,
+    /// Colour to draw the tiles with, 0: transparent
+    ink: u8,
 }
 
 impl Default for SkyEditor {
     fn default() -> Self {
-        SkyEditor { theme: 0, layer: Layer::Near, brush: Block { w: 1, cells: vec![[0, 0]] }, palette: 0, scale: 5.0, offset: 0.0, stroke: None, picking: None, sheet: None }
+        SkyEditor { theme: 0, layer: Layer::Near, brush: Block { w: 1, cells: vec![[0, 0]] }, palette: 0, scale: 5.0, offset: 0.0, stroke: None, picking: None, sheet: None, ink: 1 }
     }
 }
 
@@ -52,10 +55,17 @@ fn checker(x: usize, y: usize) -> Color32 {
 }
 
 pub(super) fn name(t: u8) -> String {
+    if let Some(k) = background::custom_index(t) {
+        return format!("My background {}", k + 1);
+    }
     if t < 0x10 { theme::name(t).into() } else { format!("Deluxe {}", t / 2 - 7) }
 }
 
 impl Project {
+    /// Landscapes to choose from: the added ones first
+    fn all_skies(&self) -> Vec<u8> {
+        self.own_skies().into_iter().chain((0..self.rom.tables.themes as u8).map(|n| 2 * n)).collect()
+    }
     pub(super) fn strip(&mut self, t: u8, ctx: &egui::Context) -> Option<&Strip> {
         if !self.skies.contains_key(&t) {
             self.skies.insert(t, History::new(Sky::load(&self.rom, t).ok()?, true));
@@ -110,7 +120,7 @@ impl App {
         egui::Popup::menu(&r).show(|ui| {
             ui.set_width(300.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                for t in (0..p.rom.tables.themes as u8).map(|n| 2 * n) {
+                for t in p.all_skies() {
                     if strip_card(ui, p, t, t == now, note(t)).clicked() {
                         pick = Some(t);
                     }
@@ -141,8 +151,9 @@ impl App {
         let frame = Frame::new().fill(PANEL).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 0 });
         egui::SidePanel::left("landscapes").exact_width(262.0).resizable(false).show_separator_line(false).frame(frame).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.add_sky_menu(ui);
                 let Some(p) = &mut self.project else { return };
-                for t in (0..p.rom.tables.themes as u8).map(|n| 2 * n) {
+                for t in p.all_skies() {
                     let note = if p.skies.get(&t).is_some_and(|s| s.is_modified()) { "modified" } else { "" };
                     if strip_card(ui, p, t, t == self.sky.theme, note).clicked() {
                         self.sky.theme = t;
@@ -156,6 +167,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 look::card(ui, icon::PAINT_BRUSH, "Brush", |ui| self.sky_brush(ui));
+                look::card(ui, icon::PALETTE, "Colours and tiles", |ui| self.sky_colours(ui));
                 look::card(ui, icon::INFO, "About backgrounds", |ui| {
                     let p = self.project.as_ref().unwrap();
                     let users = p.users(self.sky.theme);
@@ -174,12 +186,207 @@ impl App {
             self.sky_canvas(ui);
             self.messages(ctx, view);
         });
+        // A colour or a tile is changed in one go, until the button is released.
+        if self.sky.stroke.is_none()
+            && !ctx.input(|i| i.pointer.any_down())
+            && let Some(s) = self.sky()
+        {
+            s.end();
+        }
+    }
+
+    /// Button above the list: a new landscape.
+    fn add_sky_menu(&mut self, ui: &mut egui::Ui) {
+        let shown = self.sky.theme;
+        let Some(p) = &mut self.project else { return };
+        let room = p.own_skies().len() < background::CUSTOM_MAX;
+        let r = look::wide(ui, room, look::primary(icon::PLUS, "Add a background"));
+        let mut new = None;
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_width(230.0);
+            if ui.button(format!("{}  Copy of {}", icon::COPY, name(shown))).clicked() {
+                new = Some(p.skies[&shown].now.clone().own());
+            }
+            for (k, (sky, theme, ..)) in gallery::SKIES.iter().enumerate() {
+                if ui.button(format!("{}  {sky}, {}", icon::SPARKLE, theme::name(*theme))).clicked() {
+                    new = Some(gallery::sky(&p.rom, k));
+                }
+            }
+        });
+        match new {
+            Some(Ok(sky)) => {
+                if let Some(t) = p.add_sky(sky, true) {
+                    self.sky.theme = t;
+                    self.sky.stroke = None;
+                    self.status = "Background added: choose it for a track in the Tracks tab.".into();
+                }
+            }
+            Some(Err(e)) => self.error = Some(e),
+            None => {}
+        }
+    }
+
+    pub(super) fn remove_sky(&mut self, t: u8) {
+        let Some(p) = &mut self.project else { return };
+        for d in p.docs.values_mut().filter(|d| d.now.level.background == t) {
+            d.edit(|a| a.level.background = a.level.theme);
+        }
+        p.skies.remove(&t);
+        p.strips.remove(&t);
+        self.sky.theme = 0;
+        self.sky.stroke = None;
+    }
+
+    /// Colours and tiles of an added landscape.
+    fn sky_colours(&mut self, ui: &mut egui::Ui) {
+        let t = self.sky.theme;
+        let small = |t: &str| RichText::new(t).size(12.0).color(MUTED);
+        if background::custom_index(t).is_none() {
+            ui.label(small("The colours and tiles of the game serve several tracks: they cannot be changed. Add a background (a copy of this one) to paint your own."));
+            return;
+        }
+        let e = &mut self.sky;
+        let Some(p) = &mut self.project else { return };
+        let Some(doc) = p.skies.get_mut(&t) else { return };
+        let mut change: Option<(usize, u16)> = None;
+        let mut button = |ui: &mut egui::Ui, doc: &History<Sky>, c: usize, text: &str| {
+            let old = doc.now.rgb(c);
+            let mut rgb = old;
+            if ui.color_edit_button_srgb(&mut rgb).on_hover_text(text).changed() && snes(rgb) != doc.now.palette[c] {
+                change = Some((c, snes(rgb)));
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label("Sky");
+            button(ui, doc, 0, "Colour behind the two layers");
+            ui.add_space(12.0);
+            ui.label("Brush");
+            for k in 1..4 {
+                button(ui, doc, e.layer.base() + 4 * e.palette as usize + k, "Used by every cell with these three colours");
+            }
+        });
+        if let Some((c, v)) = change {
+            doc.begin();
+            doc.edit(|s| s.palette[c] = v);
+        }
+        // The first tile of the brush
+        let tile = e.brush.cells[0][0] as usize;
+        let uses = doc.now.uses();
+        if tile >= doc.now.count() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let side = 18.0;
+            let (rect, r) = ui.allocate_exact_size(Vec2::splat(8.0 * side), Sense::click_and_drag());
+            for k in 0..64 {
+                let cell = Rect::from_min_size(rect.min + vec2((k % 8) as f32, (k / 8) as f32) * side, Vec2::splat(side));
+                let v = doc.now.pixel(tile, k % 8, k / 8);
+                let c = if v == 0 { checker(4 * (k % 8), 4 * (k / 8)) } else { let c = doc.now.rgb(e.layer.base() + 4 * e.palette as usize + v as usize); Color32::from_rgb(c[0], c[1], c[2]) };
+                ui.painter().rect_filled(cell.shrink(0.5), 0.0, c);
+            }
+            if let Some(pos) = r.interact_pointer_pos().filter(|q| rect.contains(*q)) {
+                let c = (pos - rect.min) / side;
+                let (x, y) = ((c.x as usize).min(7), (c.y as usize).min(7));
+                if doc.now.pixel(tile, x, y) != e.ink {
+                    doc.begin();
+                    doc.edit(|s| s.set_pixel(tile, x, y, e.ink));
+                }
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for v in 0..4u8 {
+                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, v == e.ink, format!("Ink {v}")));
+                        let c = doc.now.rgb(e.layer.base() + 4 * e.palette as usize + v as usize);
+                        let c = if v == 0 { RAISED } else { Color32::from_rgb(c[0], c[1], c[2]) };
+                        ui.painter().rect(rect, 5.0, c, outline(v == e.ink), StrokeKind::Outside);
+                        if v == 0 {
+                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::ERASER, FontId::proportional(14.0), TEXT);
+                        }
+                        if r.on_hover_text(if v == 0 { "Transparent" } else { "Draw with this colour" }).clicked() {
+                            e.ink = v;
+                        }
+                    }
+                });
+                ui.label(small(&format!("Tile {}, shown {} times", tile + 1, uses[tile])));
+                let empty = (0..doc.now.count()).find(|&n| (0..64).all(|k| doc.now.pixel(n, k % 8, k / 8) == 0));
+                let free = (0..doc.now.count()).rev().find(|&n| uses[n] == 0 && Some(n) != empty && n != tile);
+                let b = ui.add_enabled(free.is_some(), egui::Button::new(format!("{}  Separate tile", icon::COPY)));
+                if b.on_hover_text("A copy of this tile in a free place, to change it without changing the cells that show this one").clicked()
+                    && let Some(n) = free
+                {
+                    doc.edit(|s| s.tiles.copy_within(16 * tile..16 * tile + 16, 16 * n));
+                    let look = e.brush.cells[0][1];
+                    e.brush = Block { w: 1, cells: vec![[n as u8, look]] };
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let layer = e.layer;
+        let which = if layer == Layer::Near { "near" } else { "far" };
+        let size = format!("{} x {HEIGHT}", 8 * layer.width());
+        let (mut import, mut save) = (false, false);
+        ui.horizontal(|ui| {
+            import = ui.button(format!("{}  Import a picture", icon::DOWNLOAD_SIMPLE)).on_hover_text(format!("PNG for the {which} layer, {size} pixels (another size is stretched). Transparent parts show what is behind. The game has 8 groups of 3 colours and {} tiles for both layers: the picture is simplified to fit.", background::TILES_MAX)).clicked();
+            save = ui.button(format!("{}  Save it", icon::IMAGE)).on_hover_text(format!("The {which} layer as a PNG of {size} pixels, to change it in another program")).clicked();
+        });
+        if ui.button(format!("{}  Delete this background", icon::TRASH)).clicked() {
+            self.ask = Some(Ask::RemoveSky(t));
+        }
+        if import {
+            self.import_sky(layer);
+        }
+        if save {
+            self.save_sky(layer);
+        }
+    }
+
+    fn import_sky(&mut self, layer: Layer) {
+        let Some(path) = rfd::FileDialog::new().set_title("Import a picture").add_filter("PNG picture", &["png", "PNG"]).pick_file() else { return };
+        let wide = 8 * layer.width() as u32;
+        let Some(doc) = self.sky() else { return };
+        let read = || {
+            let mut img = image::open(&path).map_err(|e| format!("{}: {e}", path.display()))?.to_rgba8();
+            if img.dimensions() != (wide, HEIGHT as u32) {
+                img = image::imageops::resize(&img, wide, HEIGHT as u32, image::imageops::FilterType::Triangle);
+            }
+            doc.now.import(layer, &img.pixels().map(|p| p.0).collect::<Vec<_>>())
+        };
+        match read() {
+            Ok(new) => doc.edit(|s| *s = new),
+            Err(e) => self.error = Some(capital(&e)),
+        }
+    }
+
+    fn save_sky(&mut self, layer: Layer) {
+        let Some(doc) = self.sky() else { return };
+        let sky = doc.now.clone();
+        let Some(out) = rfd::FileDialog::new().add_filter("png", &["png"]).set_file_name(format!("{}.png", name(self.sky.theme))).save_file() else { return };
+        if self.project.as_ref().is_some_and(|p| cli::same_file(&p.path, &out)) {
+            self.error = Some("Choose another file: the source ROM is never overwritten.".into());
+            return;
+        }
+        let wide = 8 * layer.width();
+        let mut px = vec![[0u8; 4]; wide * HEIGHT];
+        for i in 0..ROWS * layer.width() {
+            let (x, y) = (i % layer.width(), i / layer.width());
+            for (k, c) in sky.pixels(layer, sky.cell(layer, x, y)).into_iter().enumerate().filter(|c| c.1 != 0) {
+                let [r, g, b] = sky.rgb(c);
+                px[(8 * y + k / 8) * wide + 8 * x + k % 8] = [r, g, b, 255];
+            }
+        }
+        match image::save_buffer_with_format(&out, &px.concat(), wide as u32, HEIGHT as u32, image::ColorType::Rgba8, image::ImageFormat::Png) {
+            Ok(()) => self.status = format!("{} written", out.file_name().unwrap_or_default().to_string_lossy()),
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 
     fn sky_brush(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let Some(p) = &self.project else { return };
-        let sky = &p.skies[&self.sky.theme].now;
+        let (sky, revision) = (&p.skies[&self.sky.theme].now, p.skies[&self.sky.theme].revision);
         let e = &mut self.sky;
         ui.horizontal(|ui| {
             for (l, text) in [(Layer::Near, "Near layer"), (Layer::Far, "Far layer")] {
@@ -189,7 +396,7 @@ impl App {
             }
         });
         // Tiles
-        let key = (e.theme, e.layer, e.palette);
+        let key = (e.theme, e.layer, e.palette, revision);
         if e.sheet.as_ref().is_none_or(|s| s.0 != key) {
             let mut img = ColorImage::filled([128, 128], look::BG);
             for n in 0..sky.count() {
@@ -296,15 +503,15 @@ impl App {
                     if look::icon_button(ui, icon::MINUS, "Zoom out", false, true, 32.0).on_hover_text("Zoom out").clicked() {
                         self.sky.zoom(0.8);
                     }
-                    let on = self.project.as_ref().is_some_and(|p| p.skies[&t].is_modified());
+                    let on = self.project.as_ref().is_some_and(|p| p.skies[&t].is_modified() && p.skies[&t].saved().is_some());
                     reset = ui.add_enabled(on, egui::Button::new(format!("{}  Back to the version of the ROM", icon::CLOCK_COUNTER_CLOCKWISE))).clicked();
                 });
             });
         });
         if reset
             && let Some(p) = &mut self.project
-            && let Ok(old) = Sky::load(&p.rom, t)
             && let Some(s) = p.skies.get_mut(&t)
+            && let Some(old) = s.saved().cloned()
         {
             s.edit(|s| *s = old);
         }

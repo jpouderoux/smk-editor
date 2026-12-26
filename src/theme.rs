@@ -88,7 +88,7 @@ pub(crate) fn colours_used(rom: &Rom, id: u8) -> Result<HashSet<usize>, String> 
     Ok(out)
 }
 
-/// `background`: theme of the landscape, whose sky shows through the transparent pixels.
+/// `background`: landscape, whose sky shows through the transparent pixels.
 pub fn load(rom: &Rom, id: u8, background: u8) -> Result<Theme, String> {
     let t = &rom.tables;
     let n = id as usize / 2;
@@ -98,10 +98,9 @@ pub fn load(rom: &Rom, id: u8, background: u8) -> Result<Theme, String> {
     let block = |table: usize| decompress(&rom.data, rom.pointer(table + 3 * n)).map(|r| r.0);
     let mut pal = block(t.palettes)?;
     pal.resize(512, 0);
-    let sky = decompress(&rom.data, rom.pointer(t.palettes + 3 * (background as usize / 2).min(t.themes - 1)))?.0;
+    let sky = crate::background::sky_colour(rom, background)?;
     let color = |i: usize| {
-        let p = if i == 0 { &sky } else { &pal };
-        rgb(u16::from_le_bytes([p[2 * i], p[2 * i + 1]]))
+        if i == 0 { rgb(sky) } else { rgb(u16::from_le_bytes([pal[2 * i], pal[2 * i + 1]])) }
     };
     let mut tiles = vec![[color(0); 64]; 256];
     let mut used = [false; 256];

@@ -3,6 +3,9 @@ mod backgrounds;
 mod objects;
 mod play;
 mod race;
+mod recent;
+mod road;
+mod tracks;
 
 use self::backgrounds::{SkyEditor, Strip};
 use self::play::Play;
@@ -12,11 +15,13 @@ use crate::ui::{self as look, ACCENT, BAD, CARD, GOOD, LINE, MUTED, ON_ACCENT, P
 use egui::{Align, Align2, Color32, ColorImage, FontId, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
 use smk_core::arena::{self, Arena, GATES_MAX, Gate, NAME_MAX, SHINE, ZONES_MAX, Zone};
-use smk_core::background::Sky;
+use smk_core::background::{self, Sky};
+use smk_core::borders::{Borders, Lessons};
 use smk_core::coast::{self, Coast};
 use smk_core::doc::{Doc, History, Stamp, Symmetry, span};
-use smk_core::level::{self, Issue, SIZE, Severity};
-use smk_core::rom::Rom;
+use smk_core::extra::{self, Extra};
+use smk_core::level::{self, Issue, Level, SIZE, Severity};
+use smk_core::rom::{Contents, Rom};
 use smk_core::elements::{Element, Kit};
 use smk_core::route;
 use smk_core::theme::{self, BEACH, Theme};
@@ -27,6 +32,8 @@ use std::sync::mpsc::{Receiver, channel};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Id {
     Arena,
+    /// Added to the game; the number only lives in the editor.
+    Added(usize),
     Track(usize),
 }
 
@@ -44,6 +51,7 @@ enum Tool {
     Select,
     Objects,
     Items,
+    Road,
     Path,
     Starts,
     Gates,
@@ -51,13 +59,14 @@ enum Tool {
 }
 
 impl Tool {
-    const ALL: [(Tool, &'static str, Key, &'static str, &'static str); 10] = [
+    const ALL: [(Tool, &'static str, Key, &'static str, &'static str); 11] = [
         (Tool::Pencil, "Pencil", Key::B, "Paint with the brush. Right click: pick the tile.", icon::PENCIL_SIMPLE),
         (Tool::Rectangle, "Rectangle", Key::R, "Fill a rectangle with the brush. Right click: pick the tile.", icon::SQUARE),
         (Tool::Fill, "Fill", Key::F, "Fill an area of identical tiles. Right click: pick the tile.", icon::PAINT_BUCKET),
         (Tool::Select, "Select", Key::S, "Select a rectangle, then copy it as a brush (Ctrl+C).", icon::SELECTION),
         (Tool::Objects, "Objects", Key::O, "Puddles, oil, bumps, holes, walls... ready to lay. Click: lay. Right click: remove.", icon::SHAPES),
         (Tool::Items, "Items", Key::I, "Click: add. Drag: move. Right click: delete.", icon::QUESTION),
+        (Tool::Road, "Road", Key::D, "Draw the road with a few dots: the whole track is made from it.", icon::ROAD_HORIZON),
         (Tool::Path, "Computer karts", Key::P, "The path that the computer karts follow, and their speed.", icon::PATH),
         (Tool::Starts, "Starts", Key::T, "Drag the starts and the finish line.", icon::FLAG_CHECKERED),
         (Tool::Gates, "Gates", Key::G, "Gate Rush. Click: add. Drag: move. Q / E: turn. Right click: delete.", icon::FLAG_PENNANT),
@@ -67,7 +76,7 @@ impl Tool {
     fn is_for(self, id: Id) -> bool {
         match self {
             Tool::Gates | Tool::Zones => id == Id::Arena,
-            Tool::Path | Tool::Starts => id != Id::Arena,
+            Tool::Road | Tool::Path | Tool::Starts => id != Id::Arena,
             _ => true,
         }
     }
@@ -85,6 +94,8 @@ enum Drag {
     Zone((i32, i32)),
     Drop(usize),
     Route(Grab),
+    /// Dot of the road
+    Point(usize),
 }
 
 #[derive(Clone)]
@@ -92,6 +103,9 @@ enum Ask {
     Open(Option<PathBuf>),
     Quit,
     RemoveArena,
+    AddTrack,
+    RemoveTrack(Id),
+    RemoveSky(u8),
     /// No emulator core was found.
     Emulator,
 }
@@ -125,6 +139,14 @@ struct Project {
     /// Small pictures of the track list, with the revision they show.
     thumbs: HashMap<Id, (u64, TextureHandle)>,
     arena_in_rom: bool,
+    /// Added tracks and landscapes that the ROM holds
+    added_in_rom: BTreeSet<Id>,
+    skies_in_rom: BTreeSet<u8>,
+    next_added: usize,
+    /// Kinds of ground for the roads, by theme
+    grounds: HashMap<u8, tracks::Grounds>,
+    /// Added landscapes as the ROM in memory has them
+    synced: HashMap<u8, u64>,
     /// Why the additional arena cannot be edited in this ROM.
     arena_error: Option<String>,
 }
@@ -155,7 +177,18 @@ impl Project {
         }
         let arena_in_rom = !docs.is_empty();
         let tracks = level::track_list(rom.kind);
-        Ok(Project { path: path.into(), rom, tracks, codes: codes.into_iter().collect(), docs, skins: HashMap::new(), skies: BTreeMap::new(), kits: HashMap::new(), strips: HashMap::new(), backgrounds, thumbs: HashMap::new(), arena_in_rom, arena_error })
+        for (k, e) in rom.extras.iter().enumerate() {
+            theme::load(&rom, e.level.theme, e.level.background)?;
+            docs.insert(Id::Added(k), Doc::added(e.clone(), true));
+        }
+        // The added landscapes may change their numbers: the tracks that show them are always written again.
+        for (n, _) in backgrounds.iter().enumerate().filter(|b| background::custom_index(*b.1).is_some()) {
+            docs.insert(Id::Track(n), Doc::track(rom.track(n)?));
+        }
+        let skies: BTreeMap<u8, History<Sky>> = rom.landscapes.iter().enumerate().map(|(k, s)| (background::custom(k), History::new(s.clone(), true))).collect();
+        let added_in_rom = docs.keys().copied().filter(|i| matches!(i, Id::Added(_))).collect();
+        let (skies_in_rom, next_added) = (skies.keys().copied().collect(), rom.extras.len());
+        Ok(Project { added_in_rom, skies_in_rom, next_added, grounds: HashMap::new(), synced: HashMap::new(), path: path.into(), rom, tracks, codes: codes.into_iter().collect(), docs, skins: HashMap::new(), skies, kits: HashMap::new(), strips: HashMap::new(), backgrounds, thumbs: HashMap::new(), arena_in_rom, arena_error })
     }
 
     fn load(&mut self, id: Id, ctx: &egui::Context) -> Result<(), String> {
@@ -214,11 +247,12 @@ impl Project {
     fn title(&self, id: Id) -> String {
         match id {
             Id::Arena => format!("{} (new arena)", self.docs.get(&id).map_or("", |d| d.now.name.trim())),
+            Id::Added(_) => self.docs.get(&id).map_or(String::new(), |d| d.now.name.trim().into()),
             Id::Track(n) => self.tracks.iter().flat_map(|g| &g.1).find(|t| t.0 == n).map_or(String::new(), |t| t.1.clone()),
         }
     }
     fn is_modified(&self) -> bool {
-        self.docs.values().any(|d| d.is_modified()) || self.skies.values().any(|s| s.is_modified()) || self.arena_in_rom != self.docs.contains_key(&Id::Arena)
+        self.docs.values().any(|d| d.is_modified()) || self.skies.values().any(|s| s.is_modified()) || self.arena_in_rom != self.docs.contains_key(&Id::Arena) || self.added_in_rom != self.added().into_iter().collect() || self.skies_in_rom != self.own_skies().into_iter().collect()
     }
     fn check(&self, id: Id) -> Vec<Issue> {
         let doc = &self.docs[&id];
@@ -228,13 +262,19 @@ impl Project {
         if smk_core::background::clash(&self.rom, level.theme, level.background).unwrap_or(false) {
             out.push(Issue::warning("The ground needs some colours of this background: it will not look quite the same in the game. Test the track to see it.", None));
         }
-        let Id::Track(n) = id else { return out };
+        if let Some(e) = doc.now.extra {
+            out.extend(extra::check_name(&doc.now.name).err().map(|e| Issue::error(capital(&e), None)));
+            if self.added().iter().any(|i| *i != id && self.info(*i).is_some_and(|o| o.slot == e.slot)) {
+                out.push(Issue::error("Another added track has the same place in the menus", None));
+            }
+        }
+        let Some(n) = self.base(id) else { return out };
         out.extend(route::check(level, &th));
         let fall = |map: &[u8]| map.iter().position(|&t| theme::is_fall(th.surface[t as usize]));
         if let (Some(i), Ok(old)) = (fall(&doc.now.level.map), self.rom.track(n))
             && fall(&old.map).is_none()
         {
-            let text = "This track had no deep water or void: Lakitu may put the karts back in the wrong place";
+            let text = if id == Id::Track(n) { "This track had no deep water or void: Lakitu may put the karts back in the wrong place" } else { "The track chosen for the music and the obstacles has no deep water or void: Lakitu may put the karts back in the wrong place" };
             out.push(Issue::warning(text, Some(((i % SIZE) as i32, (i / SIZE) as i32))));
         }
         out
@@ -248,14 +288,15 @@ impl Project {
     /// Number of tracks and arenas that show a landscape
     fn users(&self, t: u8) -> usize {
         let tracks = self.backgrounds.iter().enumerate().filter(|&(n, &b)| self.docs.get(&Id::Track(n)).map_or(b, |d| d.now.level.background) == t);
-        tracks.count() + self.docs.get(&Id::Arena).is_some_and(|d| d.now.level.background == t) as usize
+        let others = self.docs.iter().filter(|(id, d)| !matches!(id, Id::Track(_)) && d.now.level.background == t);
+        tracks.count() + others.count()
     }
     /// The new ROM, with every change or, to test it, only one track shown with this background.
     fn build(&self, only: Option<(Id, u8)>) -> Result<Vec<u8>, String> {
         let wanted = |id: Id| only.is_none_or(|o| o.0 == id);
         let mut errors = Vec::new();
         for (&id, doc) in self.docs.iter().filter(|d| wanted(*d.0)) {
-            if doc.is_modified() || id == Id::Arena {
+            if doc.is_modified() || !matches!(id, Id::Track(_)) {
                 let bad = self.check(id).into_iter().filter(|i| i.severity == Severity::Error);
                 errors.extend(bad.map(|i| format!("{}: {}", self.title(id), i.text)));
             }
@@ -269,14 +310,37 @@ impl Project {
         {
             d.level.background = background;
         }
+        // The numbers of the added landscapes follow one another in the ROM. One track to test: they stay as they are.
+        let own = self.own_skies();
+        let landscapes: Vec<Sky> = if only.is_some() { self.rom.landscapes.clone() } else { own.iter().map(|t| self.skies[t].now.clone()).collect() };
+        for d in docs.values_mut().filter(|_| only.is_none()) {
+            if background::custom_index(d.level.background).is_some() {
+                d.level.background = own.iter().position(|t| *t == d.level.background).map_or(d.level.theme, background::custom);
+            }
+        }
         let tracks: Vec<_> = docs.iter().filter_map(|(id, d)| if let Id::Track(n) = id { Some((*n, &d.level)) } else { None }).collect();
-        let arena = docs.get(&Id::Arena);
-        let skies: Vec<_> = self.skies.iter().map(|(t, s)| (*t, &s.now)).collect();
-        self.rom.export(&tracks, arena, &skies)
+        let extras: Vec<Extra> = docs.values().filter_map(|d| {
+            let e = d.extra?;
+            Some(Extra { name: d.name.clone(), slot: e.slot, base: e.base, obstacles: e.obstacles, level: d.level.clone() })
+        }).collect();
+        let skies: Vec<_> = self.skies.iter().filter(|s| background::custom_index(*s.0).is_none()).map(|(t, s)| (*t, &s.now)).collect();
+        self.rom.build(Contents { tracks: &tracks, arena: docs.get(&Id::Arena), skies: &skies, extras: &extras, landscapes: &landscapes })
     }
 }
 
-type CoastJob = (Id, u64, Receiver<Result<Coast, String>>);
+/// Something long, computed beside the interface for a track as it was
+struct Job {
+    id: Id,
+    level: Level,
+    result: Receiver<Result<Done, String>>,
+}
+enum Done {
+    Coast(Coast),
+    Borders(Borders),
+    Road(Box<Level>, Vec<(i32, i32)>),
+    /// Ready-made tracks
+    Models(Vec<(usize, Level)>),
+}
 
 pub struct App {
     project: Option<Project>,
@@ -316,13 +380,15 @@ pub struct App {
     map: Option<TextureHandle>,
     map_key: Option<(Id, u64, bool, bool)>,
     issues: Vec<Issue>,
-    coast: Option<CoastJob>,
+    job: Option<Job>,
     ask: Option<Ask>,
     error: Option<String>,
     /// Message shown over the map for a few seconds, and when it appeared.
     status: String,
     toast: Option<(String, f64)>,
     search: String,
+    /// ROMs opened before, the last one first
+    recent: Vec<PathBuf>,
     quit: bool,
     smoke: Option<u32>,
 }
@@ -381,7 +447,8 @@ impl App {
             map: None,
             map_key: None,
             issues: vec![],
-            coast: None,
+            job: None,
+            recent: recent::list(),
             ask: None,
             error: None,
             status: String::new(),
@@ -400,10 +467,11 @@ impl App {
         match Project::open(path) {
             Ok(p) => {
                 self.status = format!("{} opened", p.rom.kind.label());
-                let first = if p.docs.contains_key(&Id::Arena) { Id::Arena } else { Id::Track(p.tracks[0].1[0].0) };
+                let first = if let Some(id) = p.added().first() { *id } else if p.docs.contains_key(&Id::Arena) { Id::Arena } else { Id::Track(p.tracks[0].1[0].0) };
                 self.error = p.arena_error.clone();
                 self.project = Some(p);
-                self.coast = None;
+                self.job = None;
+                self.recent = recent::add(path);
                 self.map_key = None;
                 self.sky = SkyEditor::default();
                 self.go(first, ctx);
@@ -426,9 +494,14 @@ impl App {
         self.picked = None;
         self.selection = None;
         self.drag = Drag::None;
-        if !self.tool.is_for(id) {
+        if !self.can_use(self.tool) {
             self.tool = Tool::Pencil;
         }
+    }
+
+    /// Roads are only drawn for races.
+    fn can_use(&self, t: Tool) -> bool {
+        t.is_for(self.current) && (t != Tool::Road || self.project.as_ref().is_some_and(|p| p.is_race(self.current)))
     }
 
     /// The pictures of the current theme and background, which an edit may have changed.
@@ -493,6 +566,8 @@ impl App {
                 p.docs.values_mut().for_each(|d| d.mark_saved());
                 p.skies.values_mut().for_each(|s| s.mark_saved());
                 p.arena_in_rom = p.docs.contains_key(&Id::Arena);
+                p.added_in_rom = p.added().into_iter().collect();
+                p.skies_in_rom = p.own_skies().into_iter().collect();
                 self.status = format!("{} written", out.file_name().unwrap_or_default().to_string_lossy());
             }
             Err(e) => self.error = Some(e),
@@ -534,36 +609,61 @@ impl App {
         }
     }
 
-    // ---- coast
+    // ---- long computations
 
-    fn start_coast(&mut self, ctx: &egui::Context) {
-        let Some(p) = &self.project else { return };
-        let doc = &p.docs[&self.current];
-        let (rom, map, t) = (p.rom.clone(), doc.now.level.map.clone(), doc.now.level.theme);
-        let (tx, rx) = channel();
+    fn start_job(&mut self, text: &str, ctx: &egui::Context, work: impl FnOnce() -> Result<Done, String> + Send + 'static) {
+        let Some(level) = self.doc().map(|d| d.now.level.clone()) else { return };
+        let (tx, result) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = theme::load(&rom, t, t).and_then(|th| coast::solve(&rom, &th, &map));
-            let _ = tx.send(result);
+            let _ = tx.send(work());
             ctx.request_repaint();
         });
-        self.coast = Some((self.current, doc.revision, rx));
-        self.status = "Drawing the coast...".into();
+        self.job = Some(Job { id: self.current, level, result });
+        self.status = text.into();
     }
-    fn poll_coast(&mut self) {
-        let Some((id, revision, rx)) = &self.coast else { return };
-        let result = match rx.try_recv() {
+    fn start_coast(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.project else { return };
+        let level = &p.docs[&self.current].now.level;
+        let (rom, map, t) = (p.rom.clone(), level.map.clone(), level.theme);
+        if t == BEACH {
+            self.start_job("Drawing the coast...", ctx, move || coast::solve(&rom, &theme::load(&rom, t, t)?, &map).map(Done::Coast));
+        } else {
+            self.start_job("Drawing the borders...", ctx, move || {
+                let th = theme::load(&rom, t, t)?;
+                Ok(Done::Borders(Lessons::load(&rom, t, &th)?.finish(&map, &th)))
+            });
+        }
+    }
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.job else { return };
+        let result = match job.result.try_recv() {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(_) => Err("The coast could not be computed.".into()),
+            Err(_) => Err("This could not be computed.".into()),
         };
-        let (id, revision) = (*id, *revision);
-        self.coast = None;
+        let Some(Job { id, level: before, .. }) = self.job.take() else { return };
         self.status.clear();
+        self.toast = None;
+        let done = match result {
+            Ok(Done::Models(list)) => return self.models_done(list, ctx),
+            Ok(d) => d,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
         let Some(doc) = self.project.as_mut().and_then(|p| p.docs.get_mut(&id)) else { return };
-        match result {
-            Ok(_) if doc.revision != revision => self.status = "The map changed in the meantime: coast not applied.".into(),
-            Ok(c) => {
+        if doc.now.level != before {
+            self.status = "The track changed in the meantime: the drawing was not applied.".into();
+            return;
+        }
+        let by_hand = |failed: &[(i32, i32)], help: &str| {
+            let list: Vec<String> = failed.iter().take(8).map(|(x, y)| format!("({x}, {y})")).collect();
+            (!list.is_empty()).then(|| format!("No natural border was found around these tiles: {}. {help}", list.join(", ")))
+        };
+        match done {
+            Done::Coast(c) => {
                 if c.changed > 0 {
                     doc.edit(|a| a.level.map = c.map);
                 }
@@ -576,7 +676,20 @@ impl App {
                     self.error = Some(format!("No natural coast was found around tile ({x}, {y}): widen the sand or the water there, or finish it by hand."));
                 }
             }
-            Err(e) => self.error = Some(e),
+            Done::Borders(b) => {
+                if b.changed > 0 {
+                    doc.edit(|a| a.level.map = b.map);
+                }
+                self.status = if b.changed == 0 { "The borders need no change.".into() } else { format!("Borders drawn: {} tiles changed.", b.changed) };
+                self.error = by_hand(&b.failed, "Give more room to each ground there, or finish them by hand.");
+            }
+            Done::Road(level, failed) => {
+                doc.edit(|a| a.level = *level);
+                self.picked = None;
+                self.status = "Track drawn. Press F5 to drive on it.".into();
+                self.error = by_hand(&failed, "Move the road a little and draw it again, or finish them by hand.");
+            }
+            Done::Models(_) => {}
         }
     }
 
@@ -616,7 +729,7 @@ impl App {
             return;
         }
         for (t, _, key, _, _) in Tool::ALL {
-            if hit(Modifiers::NONE, key) && t.is_for(self.current) {
+            if hit(Modifiers::NONE, key) && self.can_use(t) {
                 self.set_tool(t);
             }
         }
@@ -722,7 +835,7 @@ impl App {
                         self.export(false);
                     }
                     let title = self.project.as_ref().map_or(String::new(), |p| p.title(self.current));
-                    let race = self.project.as_ref().is_some_and(|p| matches!(self.current, Id::Track(n) if !p.rom.is_battle(n)));
+                    let race = self.project.as_ref().is_some_and(|p| p.is_race(self.current));
                     if race {
                         ui.spacing_mut().button_padding.x = 8.0;
                         let caret = egui::Button::new(RichText::new(icon::CARET_DOWN).color(ON_ACCENT)).fill(GOOD).corner_radius(9).min_size(vec2(0.0, 32.0));
@@ -768,6 +881,15 @@ impl App {
         ui.menu_button(format!("{}  File", icon::LIST), |ui| {
             if item(ui, true, icon::FOLDER_OPEN, "Open ROM...", "Ctrl+O") {
                 self.ask_open(None, ctx);
+            }
+            if !self.recent.is_empty() {
+                ui.menu_button(format!("{}   Open again", icon::CLOCK_COUNTER_CLOCKWISE), |ui| {
+                    for path in self.recent.clone() {
+                        if ui.button(path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(path.display().to_string()).clicked() {
+                            self.ask_open(Some(path), ctx);
+                        }
+                    }
+                });
             }
             ui.separator();
             if item(ui, open, icon::EXPORT, "Export a new ROM...", "Ctrl+S") {
@@ -816,6 +938,31 @@ impl App {
             ui.add(search.desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
             let find = self.search.trim().to_lowercase();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let added: Vec<(Id, String)> = p.added().into_iter().map(|i| (i, p.title(i))).filter(|t| find.is_empty() || t.1.to_lowercase().contains(&find)).collect();
+                if find.is_empty() || !added.is_empty() {
+                    if !added.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Added tracks").font(look::title_font(15.5)).color(Color32::WHITE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(added.len().to_string()).size(12.0).color(MUTED)));
+                        });
+                    }
+                    for pair in added.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for (id, name) in pair {
+                                if track_card(ui, p, *id, name, current) {
+                                    next = Some(*id);
+                                }
+                            }
+                        });
+                    }
+                    if find.is_empty() {
+                        let b = look::wide(ui, self.job.is_none(), look::primary(icon::PLUS, "Add a track"));
+                        if look::tip(b, "Add a track", "", "One more track in the game, in its own cups. The others stay as they are.").clicked() {
+                            self.ask = Some(Ask::AddTrack);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
                 if p.rom.kind.is_deluxe() && find.is_empty() {
                     if let Some(d) = p.docs.get(&Id::Arena) {
                         let (name, modified) = (d.now.name.clone(), d.is_modified());
@@ -852,7 +999,7 @@ impl App {
                     }
                     ui.add_space(4.0);
                 }
-                let mut none = true;
+                let mut none = added.is_empty();
                 for (i, (group, tracks)) in p.tracks.clone().iter().enumerate() {
                     let shown: Vec<_> = tracks.iter().filter(|t| find.is_empty() || format!("{group} {}", t.1).to_lowercase().contains(&find)).collect();
                     if shown.is_empty() {
@@ -906,6 +1053,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 match self.tool {
                     Tool::Objects => look::card(ui, icon::SHAPES, "Objects", |ui| self.object_options(ui)),
+                    Tool::Road => look::card(ui, icon::ROAD_HORIZON, "Road", |ui| self.road_options(ui, ctx)),
                     Tool::Path => look::card(ui, icon::PATH, "Computer karts", |ui| self.path_options(ui)),
                     Tool::Starts => look::card(ui, icon::FLAG_CHECKERED, "Starts and finish line", |ui| self.start_options(ui)),
                     Tool::Items => look::card(ui, icon::QUESTION, "Items", |ui| self.item_options(ui)),
@@ -913,11 +1061,14 @@ impl App {
                     Tool::Zones => look::card(ui, icon::LIFEBUOY, "Rescue zones", |ui| self.zone_options(ui)),
                     _ => look::card(ui, icon::PAINT_BRUSH, "Brush", |ui| self.brush_options(ui, ctx)),
                 }
-                if !matches!(self.tool, Tool::Path | Tool::Starts | Tool::Gates | Tool::Zones) {
+                if !matches!(self.tool, Tool::Road | Tool::Path | Tool::Starts | Tool::Gates | Tool::Zones) {
                     look::card(ui, icon::FLIP_HORIZONTAL, "Symmetry", |ui| self.symmetry_options(ui));
                 }
                 if self.current == Id::Arena {
                     look::card(ui, icon::ISLAND, "Arena", |ui| self.arena_options(ui));
+                }
+                if matches!(self.current, Id::Added(_)) {
+                    look::card(ui, icon::FLAG_BANNER, "Added track", |ui| self.extra_options(ui));
                 }
                 look::card(ui, icon::MOUNTAINS, "Background", |ui| self.background_options(ui));
                 self.issue_list(ui);
@@ -1044,9 +1195,15 @@ impl App {
                     }
                 }
             });
-            let b = look::wide(ui, self.coast.is_none(), look::primary(icon::MAGIC_WAND, "Draw a natural coast"));
+            let b = look::wide(ui, self.job.is_none(), look::primary(icon::MAGIC_WAND, "Draw a natural coast"));
             let help = "Paint the island with plain sand and shallow water, then click: the shore line is chosen for you. Blocks, bushes and closed pools are kept.";
             if look::tip(b, "Draw a natural coast", "", help).clicked() {
+                self.start_coast(ctx);
+            }
+        } else {
+            let b = look::wide(ui, self.job.is_none(), look::primary(icon::MAGIC_WAND, "Draw natural borders"));
+            let help = "Paint road, grass, sand, lava... with plain tiles, then click: the tiles between them are chosen as the game does. What is already right does not change.";
+            if look::tip(b, "Draw natural borders", "", help).clicked() {
                 self.start_coast(ctx);
             }
         }
@@ -1212,7 +1369,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (i, (t, name, key, help, sign)) in Tool::ALL.into_iter().enumerate() {
-                        if !t.is_for(self.current) {
+                        if !self.can_use(t) {
                             continue;
                         }
                         if i == 4 || i == 6 {
@@ -1275,7 +1432,7 @@ impl App {
         if !self.status.is_empty() {
             self.toast = Some((std::mem::take(&mut self.status), now));
         }
-        let busy = self.coast.is_some();
+        let busy = self.job.is_some();
         let Some((text, since)) = &self.toast else { return };
         let age = now - since;
         if age > 4.5 && !busy {
@@ -1310,7 +1467,7 @@ impl App {
                 look::chequers(ui.painter(), band(y), 12.0, look::BG, Color32::from_rgb(33, 39, 60));
             }
             circuit(ui.painter(), view);
-            let size = vec2(520.0, 372.0);
+            let size = vec2(520.0, 376.0 + 24.0 * self.recent.len().min(3) as f32);
             let rect = Rect::from_center_size(view.center(), size);
             let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
             ui.painter().add(look::shadow().as_shape(rect, egui::CornerRadius::same(20)));
@@ -1328,7 +1485,15 @@ impl App {
                         self.ask_open(None, ctx);
                     }
                     ui.label(RichText::new("or drop the file here").size(12.5).color(MUTED));
-                    ui.add_space(14.0);
+                    ui.add_space(8.0);
+                    for path in self.recent.iter().take(3).cloned().collect::<Vec<_>>() {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let text = RichText::new(format!("{}  {name}", icon::CLOCK_COUNTER_CLOCKWISE)).size(13.5);
+                        if ui.add(egui::Button::new(text).frame(false).truncate()).on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.ask_open(Some(path), ctx);
+                        }
+                    }
+                    ui.add_space(8.0);
                     ui.label(RichText::new("Super Mario Kart and Super Mario Kart Deluxe, USA or Europe").size(12.5).color(MUTED));
                 });
             });
@@ -1464,6 +1629,7 @@ impl App {
             }
             Tool::Objects => self.remove_object(t),
             Tool::Path => self.delete_area(f),
+            Tool::Road => self.remove_point(f),
             Tool::Starts => {}
             Tool::Gates => {
                 if let Some(n) = self.gate_under(f) {
@@ -1519,6 +1685,7 @@ impl App {
                 self.lay_object(t);
                 Drag::None
             }
+            Tool::Road => self.press_road(f).map_or(Drag::None, Drag::Point),
             Tool::Path | Tool::Starts => self.press_route(t, f, shift).map_or(Drag::None, Drag::Route),
             Tool::Items => {
                 let mut n = self.item_under(t);
@@ -1588,6 +1755,7 @@ impl App {
             }
             Drag::Select(from) => self.selection = Some((from, t)),
             Drag::Route(grab) => self.drag_route(grab, f),
+            Drag::Point(n) => self.drag_point(n, f),
             Drag::Item(n, grab) => {
                 let p = self.project.as_mut().unwrap();
                 let d = p.docs.get_mut(&self.current).unwrap();
@@ -1630,6 +1798,7 @@ impl App {
                 }
             }
             Drag::Route(grab) => self.release_route(grab, t),
+            Drag::Point(_) => self.release_point(),
             Drag::Zone(from) => {
                 if from == t {
                     self.picked = self.zone_under(t);
@@ -1655,7 +1824,7 @@ impl App {
         }
     }
 
-    fn paint(&self, ui: &egui::Ui, view: Rect, hover: Option<Pos2>) {
+    fn paint(&mut self, ui: &egui::Ui, view: Rect, hover: Option<Pos2>) {
         let Some(p) = &self.project else { return };
         let a = &p.docs[&self.current].now;
         let g = ui.painter_at(view);
@@ -1702,6 +1871,11 @@ impl App {
         if self.tool == Tool::Path {
             self.paint_path(&g, &at);
         }
+        if self.tool == Tool::Road {
+            self.paint_road(&g, &at);
+        }
+        let Some(p) = &self.project else { return };
+        let a = &p.docs[&self.current].now;
         match self.tool {
             Tool::Gates => {
                 for (i, gate) in a.gates[self.gate_set].iter().enumerate() {
@@ -1814,17 +1988,25 @@ impl App {
             }
             return;
         }
+        if let Ask::AddTrack = ask {
+            self.add_dialog(ctx);
+            return;
+        }
         let (title, text, yes) = match ask {
             Ask::Open(_) => ("Open another ROM?", "Your last changes were not exported: they will be lost.", "Open anyway"),
             Ask::Quit => ("Quit?", "Your last changes were not exported: they will be lost.", "Quit anyway"),
-            Ask::Emulator => return,
+            Ask::Emulator | Ask::AddTrack => return,
+            Ask::RemoveTrack(_) => ("Delete this track?", "The added track leaves the menus of the game. This cannot be undone.", "Delete"),
+            Ask::RemoveSky(_) => ("Delete this background?", "The tracks that show it go back to the background of their scenery.", "Delete"),
             Ask::RemoveArena => ("Remove the arena?", "The additional arena leaves the battle menu. This cannot be undone.", "Remove"),
         };
         let done = Self::dialog(ctx, icon::QUESTION, WARN, title, text, |ui| choice(ui.add(look::danger(yes)).clicked(), 2) + choice(ui.button("Cancel").clicked(), 1));
         if done == 2 {
             self.ask = None;
             match ask {
-                Ask::Emulator => {}
+                Ask::Emulator | Ask::AddTrack => {}
+                Ask::RemoveTrack(id) => self.remove_track(id, ctx),
+                Ask::RemoveSky(t) => self.remove_sky(t),
                 Ask::Open(path) => self.do_open(path, ctx),
                 Ask::Quit => {
                     self.quit = true;
@@ -1933,7 +2115,10 @@ impl eframe::App for App {
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
             self.ask_open(Some(path), ctx);
         }
-        self.poll_coast();
+        self.poll_job(ctx);
+        if self.project.as_mut().is_some_and(Project::sync_skies) {
+            self.map_key = None;
+        }
         if self.play.is_some() {
             self.play_view(ctx);
         } else {

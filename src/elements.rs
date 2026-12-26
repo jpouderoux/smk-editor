@@ -98,7 +98,7 @@ const LARGEST: i32 = 20;
 const KEPT: usize = 24;
 
 /// Tiles joined to (x, y), even by a corner, that are not `ground`; `None` if they reach the edge or go too far.
-fn group(map: &[u8], ground: u8, x: i32, y: i32, seen: &mut [bool]) -> Option<Vec<(i32, i32)>> {
+pub(crate) fn group(map: &[u8], ground: u8, x: i32, y: i32, seen: &mut [bool]) -> Option<Vec<(i32, i32)>> {
     let n = SIZE as i32;
     let (mut todo, mut out, mut open) = (vec![(x, y)], vec![], false);
     while let Some((x, y)) = todo.pop() {
@@ -116,7 +116,7 @@ fn group(map: &[u8], ground: u8, x: i32, y: i32, seen: &mut [bool]) -> Option<Ve
     let (x0, y0, x1, y1) = bounds(&out);
     (!open && !out.is_empty() && x1 - x0 < LARGEST && y1 - y0 < LARGEST).then_some(out)
 }
-fn bounds(cells: &[(i32, i32)]) -> (i32, i32, i32, i32) {
+pub(crate) fn bounds(cells: &[(i32, i32)]) -> (i32, i32, i32, i32) {
     cells.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |b, c| (b.0.min(c.0), b.1.min(c.1), b.2.max(c.0), b.3.max(c.1)))
 }
 

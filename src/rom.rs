@@ -2,6 +2,7 @@
 use crate::arena::{self, Arena};
 use crate::background::{self, Sky};
 use crate::codec::{compress, decompress};
+use crate::extra::{self, Extra};
 use crate::level::{Item, Level, MAX_ITEMS, SIZE};
 use crate::route::{self, Route};
 
@@ -52,9 +53,29 @@ pub struct Rom {
     /// ROM without the 512-byte copier header.
     pub data: Vec<u8>,
     pub tables: Tables,
+    /// Tracks added to the game; their numbers follow those of its own tracks. `data` holds none of their code.
+    pub extras: Vec<Extra>,
+    /// Landscapes added to the game
+    pub landscapes: Vec<Sky>,
+    /// The ROM as it was opened, without header
+    pub original: Vec<u8>,
+}
+
+/// What a new ROM holds, instead of what the opened one does.
+#[derive(Clone, Copy)]
+pub struct Contents<'a> {
+    pub tracks: &'a [(usize, &'a Level)],
+    /// `None` leaves the ROM without the additional arena.
+    pub arena: Option<&'a Arena>,
+    /// Landscapes changed, with their theme
+    pub skies: &'a [(u8, &'a Sky)],
+    pub extras: &'a [Extra],
+    pub landscapes: &'a [Sky],
 }
 
 const DELUXE_LEN: usize = 0x30_0000;
+/// Size of a Deluxe ROM enlarged by this program, and the largest one of the console
+const MAX_LEN: usize = 0x40_0000;
 /// Zeros at the end of the Deluxe ROM, after the arena area.
 const DELUXE_FREE: usize = 0x2e_8000;
 /// Marks an original ROM enlarged by this program.
@@ -78,9 +99,11 @@ impl Rom {
             (true, 2) => Kind::DeluxeEu,
             _ => return Err("Only the American and European versions are supported.".into()),
         };
+        let original = data.clone();
+        let added = extra::unhook(&mut data, kind)?;
         let rd = |a: usize| data[a] as usize | (data[a + 1] as usize) << 8 | (data[a + 2] as usize) << 16;
         let tables = if deluxe {
-            if data.len() != DELUXE_LEN {
+            if data.len() != DELUXE_LEN && data.len() != MAX_LEN {
                 return Err("Unknown version of Super Mario Kart Deluxe (unexpected size).".into());
             }
             let index = if kind == Kind::DeluxeUs { 0x1_ef13 } else { 0x1_ef15 };
@@ -123,7 +146,11 @@ impl Rom {
                 patterns: if us { 0x4_f23d } else { 0x4_f159 },
             }
         };
-        let rom = Rom { kind, data, tables };
+        let mut rom = Rom { kind, original, data, tables, extras: vec![], landscapes: vec![] };
+        rom.landscapes = background::read_customs(&rom)?;
+        if let Some(block) = added {
+            rom.extras = extra::take(&mut rom, block)?;
+        }
         // Reject a ROM whose tables are not where we expect them, instead of damaging it.
         for id in 0..rom.tables.tracks {
             rom.track(id).map_err(|e| format!("Track {id:#04x} cannot be read ({e}). Unknown version of the game?"))?;
@@ -160,6 +187,9 @@ impl Rom {
     }
 
     pub fn track(&self, id: usize) -> Result<Level, String> {
+        if id >= self.tables.tracks {
+            return self.extras.get(id - self.tables.tracks).map(|e| e.level.clone()).ok_or_else(|| "no such track".into());
+        }
         let at = self.overlay_offset(id);
         let theme = self.data[self.tables.track_themes + id];
         Ok(Level {
@@ -184,10 +214,21 @@ impl Rom {
         (w, h, &self.data[at..at + w * h])
     }
 
-    /// Build a new ROM. `arena`: `None` leaves the ROM without the additional arena.
-    /// `skies`: landscapes changed, with their theme.
+    /// Build a new ROM; the added tracks and landscapes are kept.
     pub fn export(&self, tracks: &[(usize, &Level)], arena: Option<&Arena>, skies: &[(u8, &Sky)]) -> Result<Vec<u8>, String> {
+        let mut extras = self.extras.clone();
+        for (id, level) in tracks {
+            if let Some(e) = id.checked_sub(self.tables.tracks).and_then(|k| extras.get_mut(k)) {
+                e.level = (*level).clone();
+            }
+        }
+        let own: Vec<_> = tracks.iter().filter(|t| t.0 < self.tables.tracks).copied().collect();
+        self.build(Contents { tracks: &own, arena, skies, extras: &extras, landscapes: &self.landscapes })
+    }
+
+    pub fn build(&self, Contents { tracks, arena, skies, extras, landscapes }: Contents) -> Result<Vec<u8>, String> {
         let mut out = self.clone();
+        out.landscapes = landscapes.to_vec();
         if self.kind.is_deluxe() {
             arena::write(&mut out, arena)?;
         } else if arena.is_some() {
@@ -214,8 +255,12 @@ impl Rom {
             shown.push((id, theme, sky));
         }
         shown.extend(arena.map(|a| (background::ARENA, a.level.theme, a.level.background)));
+        shown.extend(extras.iter().enumerate().map(|(i, e)| (background::EXTRAS + i, e.level.theme, e.level.background)));
         shown.retain(|s| s.1 != s.2);
-        background::write(&mut out, &shown).map_err(|e| format!("Background: {e}"))?;
+        let bases: Vec<u8> = extras.iter().map(|e| e.base as u8).collect();
+        background::write(&mut out, &shown, &bases).map_err(|e| format!("Background: {e}"))?;
+        // Last: its hooks call those of the rest.
+        extra::write(&mut out, extras)?;
         out.finish();
         Ok(out.data)
     }
@@ -324,7 +369,7 @@ impl Rom {
                     return Ok(at);
                 }
             }
-            if self.kind.is_deluxe() || self.data.len() >= 0x40_0000 {
+            if self.data.len() >= MAX_LEN {
                 return Err("no space left in the ROM".into());
             }
             let size = (self.data.len() + 1).next_power_of_two();

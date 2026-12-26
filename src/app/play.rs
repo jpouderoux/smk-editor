@@ -214,14 +214,14 @@ fn game(library: &Path, rom: Vec<u8>, kind: Kind, place: Place, shared: &Shared,
     Ok(())
 }
 
-/// File that remembers the core chosen by the user.
-fn choice_file() -> Option<PathBuf> {
+/// File of the settings folder
+pub(super) fn setting(name: &str) -> Option<PathBuf> {
     let dir = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) { dir("APPDATA") } else { dir("XDG_CONFIG_HOME").or_else(|| Some(dir("HOME")?.join(".config"))) };
-    Some(base?.join("smk-editor").join("emulator.txt"))
+    Some(base?.join("smk-editor").join(name))
 }
 fn library() -> Option<PathBuf> {
-    let chosen = choice_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| PathBuf::from(s.trim()));
+    let chosen = setting("emulator.txt").and_then(|f| std::fs::read_to_string(f).ok()).map(|s| PathBuf::from(s.trim()));
     chosen.filter(|p| p.is_file()).or_else(emulator::find)
 }
 
@@ -248,14 +248,16 @@ impl App {
         };
         let place = match self.current {
             Id::Arena => Place::Arena,
+            // The ROM to test holds this added track only.
+            Id::Added(_) => Place::Added { index: 0, base: p.base(self.current).unwrap_or(0), prix },
             Id::Track(n) if p.rom.is_battle(n) => Place::Battle(n),
             Id::Track(n) if prix => Place::GrandPrix(n),
             Id::Track(n) => Place::Race(n),
         };
         test_drive::prepare(&mut rom, p.rom.kind, place);
         let mode = match place {
-            Place::Race(_) => "Time trial: the game leaves out the items",
-            Place::GrandPrix(_) => "Grand Prix, 100cc",
+            Place::Race(_) | Place::Added { prix: false, .. } => "Time trial: the game leaves out the items",
+            Place::GrandPrix(_) | Place::Added { .. } => "Grand Prix, 100cc",
             _ => "Battle, player 2 does not move",
         };
         let shared = Arc::new(Shared::default());
@@ -274,7 +276,7 @@ impl App {
     pub(super) fn choose_emulator(&mut self, ctx: &egui::Context) {
         let ext = std::env::consts::DLL_EXTENSION;
         let Some(path) = rfd::FileDialog::new().set_title("Choose a libretro core for the Super Nintendo").add_filter("libretro core", &[ext]).pick_file() else { return };
-        let saved = choice_file().ok_or_else(|| "no settings folder".to_string()).and_then(|f| {
+        let saved = setting("emulator.txt").ok_or_else(|| "no settings folder".to_string()).and_then(|f| {
             std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&f, path.to_string_lossy().as_bytes())).map_err(|e| format!("{}: {e}", f.display()))
         });
         match saved {

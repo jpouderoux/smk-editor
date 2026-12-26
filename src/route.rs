@@ -153,7 +153,7 @@ impl Route {
     }
 }
 
-fn parse(data: &[u8], mut at: usize, mut target: usize) -> Option<Vec<Area>> {
+pub(crate) fn parse(data: &[u8], mut at: usize, mut target: usize) -> Option<Vec<Area>> {
     let mut out = vec![];
     while *data.get(at)? != 0xff {
         if out.len() >= MAX_AREAS {
@@ -191,6 +191,14 @@ fn pack(areas: &[Area]) -> (Vec<u8>, usize) {
     let targets = out.len();
     out.extend(areas.iter().flat_map(|a| [a.target.0, a.target.1, a.speed | (a.crossing as u8) << 7]));
     (out, targets)
+}
+
+/// `pack`, for data that can be written
+pub(crate) fn packed(areas: &[Area]) -> Result<(Vec<u8>, usize), String> {
+    if areas.is_empty() || areas.len() > MAX_AREAS || areas.iter().any(|a| !a.fits()) {
+        return Err(format!("path of the computer karts: area outside the map, or not between 1 and {MAX_AREAS} areas"));
+    }
+    Ok(pack(areas))
 }
 
 struct Places {

@@ -324,6 +324,7 @@ fn every_track_can_be_tested(wanted: Kind) {
                 let theme = match place {
                     Place::Race(n) | Place::GrandPrix(n) | Place::Battle(n) => rom.track(n).unwrap().theme,
                     Place::Arena => theme::BEACH,
+                    Place::Added { .. } => unreachable!(),
                 };
                 assert_eq!(core.peek(0x126), theme, "{kind:?} {place:?}");
                 core.run([0, 0], true);
@@ -342,6 +343,7 @@ fn every_track_can_be_tested(wanted: Kind) {
                         (starts(n).karts(), karts)
                     }
                     Place::Battle(n) => (starts(n).karts(), vec![kart(0), kart(1)]),
+                    Place::Added { .. } => unreachable!(),
                     Place::Arena => (arena::STARTS.map(|s| (8 * s.0, 8 * s.1)).to_vec(), vec![kart(0), kart(1)]),
                 };
                 assert_eq!(found, wanted, "{kind:?} {place:?}");
@@ -773,5 +775,436 @@ fn laid_objects_work_in_the_exported_game() {
         let (less, more) = (*gap(&oil).iter().min().unwrap(), *gap(&zipper).iter().max().unwrap());
         eprintln!("laid {kind:?}: oil {less}, zipper {more}");
         assert!(less < -200 && more > 400, "{kind:?}: oil {less}, zipper {more}");
+    }
+}
+
+/// Tracks added to the game: themes, places in the menu and data that differ from their base.
+fn added_tracks(rom: &Rom, bases: &[usize]) -> Vec<smk_core::extra::Extra> {
+    use smk_core::route::Starts;
+    let one = |(i, &base): (usize, &usize)| {
+        let mut level = rom.track(base).unwrap();
+        level.items = level.items[..level.items.len().min(5)].to_vec();
+        level.map[5 + i] ^= 1;
+        level.background = 2 * i as u8;
+        if let Starts::Race { x, y, .. } = &mut level.route.starts {
+            *y += 8;
+            *x += if i % 2 == 0 { 4 } else { -4 };
+        }
+        level.route.finish.as_mut().unwrap().line += 8;
+        level.route.areas.iter_mut().for_each(|a| a.speed = 1);
+        smk_core::extra::Extra { name: format!("NEW TRACK {i}"), slot: 3 * i + 1, base, obstacles: i % 2 == 0, level }
+    };
+    bases.iter().enumerate().map(one).collect()
+}
+
+/// Race tracks of the game, one per theme
+fn one_per_theme(rom: &Rom) -> Vec<usize> {
+    let mut seen = vec![];
+    (0..rom.tables.tracks).filter(|&i| !rom.is_battle(i)).filter(|&i| { let t = rom.track(i).unwrap().theme; !seen.contains(&t) && { seen.push(t); true } }).collect()
+}
+
+fn contents<'a>(extras: &'a [smk_core::extra::Extra], arena: Option<&'a Arena>, landscapes: &'a [smk_core::background::Sky]) -> smk_core::rom::Contents<'a> {
+    smk_core::rom::Contents { tracks: &[], arena, skies: &[], extras, landscapes }
+}
+
+#[test]
+fn added_tracks_round_trip() {
+    use smk_core::background::{self, Layer, Sky};
+    for (kind, data) in roms() {
+        let rom = Rom::parse(data.clone()).unwrap();
+        let bases = one_per_theme(&rom);
+        assert_eq!(bases.len(), rom.tables.themes, "{kind:?}");
+        let bases = &bases[..bases.len().min(7)];
+        let mut extras = added_tracks(&rom, bases);
+        let mut sky = Sky::load(&rom, 6).unwrap();
+        sky.set(Layer::Near, 3, 1, [2, 4]);
+        sky.tiles.resize(16 * background::TILES_MAX, 0);
+        (0..256).filter(|c| *c != 0 && !(64..128).contains(c)).for_each(|c| sky.palette[c] = 0);
+        sky.palette[65] = 0x1234;
+        let mut other = sky.clone();
+        other.palette[0] = 0x7fff;
+        extras[2].level.background = background::custom(1);
+        let landscapes = [sky, other];
+        let arena = kind.is_deluxe().then(Arena::koopa_island);
+        let mut edited = rom.track(9).unwrap();
+        edited.background = background::custom(0);
+        edited.route.areas[0].speed ^= 1;
+        let tracks = [(9, &edited)];
+        let new = rom.build(smk_core::rom::Contents { tracks: &tracks, ..contents(&extras, arena.as_ref(), &landscapes) }).unwrap();
+        let one = Rom::parse(new.clone()).unwrap();
+        assert!(one.extras == extras, "{kind:?}");
+        assert!(one.landscapes == landscapes);
+        assert!(one.arena().unwrap() == arena);
+        assert!(one.track(9).unwrap() == edited);
+        assert!((0..rom.tables.tracks).filter(|&i| i != 9).all(|i| one.track(i).unwrap() == rom.track(i).unwrap()));
+        assert!(one.track(rom.tables.tracks + 1).unwrap() == extras[1].level);
+        assert!(one.export(&[], arena.as_ref(), &[]).unwrap() == new, "{kind:?}: not stable");
+        // An added track edited like the others
+        let mut l = extras[1].level.clone();
+        l.map[700] ^= 1;
+        let two = Rom::parse(one.export(&[(rom.tables.tracks + 1, &l)], arena.as_ref(), &[]).unwrap()).unwrap();
+        assert!(two.extras[1].level == l && two.extras[0] == extras[0]);
+        // Back to the original
+        let old = rom.track(9).unwrap();
+        let back = one.build(smk_core::rom::Contents { tracks: &[(9, &old)], ..contents(&[], None, &[]) }).unwrap();
+        let diff: Vec<_> = (0..data.len()).filter(|&i| data[i] != back[i] && !(0xffd7..0xffe0).contains(&i)).collect();
+        assert!(diff.is_empty(), "{kind:?}: {diff:x?}");
+        assert!(back[data.len()..].iter().skip(8).all(|&b| b == 0));
+        // As many as the menu holds
+        let full: Vec<_> = (0..smk_core::extra::places(kind)).map(|i| {
+            let base = bases[i % bases.len()];
+            smk_core::extra::Extra { name: format!("T{i}"), slot: i, base, obstacles: true, level: rom.track(base).unwrap() }
+        }).collect();
+        let full_rom = rom.build(contents(&full, arena.as_ref(), &landscapes)).unwrap();
+        eprintln!("{kind:?}: {} KiB with all the places used", full_rom.len() / 1024);
+        assert!(Rom::parse(full_rom).unwrap().extras == full);
+        let mut bad = extras.clone();
+        bad[0].slot = bad[1].slot;
+        assert!(rom.build(contents(&bad, None, &[])).is_err());
+    }
+}
+
+/// The added tracks in the emulator: their own data is loaded, the computer karts run on them, and the tracks of the game stay as they are.
+fn added_tracks_are_driven(wanted: Kind) {
+    use smk_core::emulator::{self, Core};
+    use smk_core::test_drive::{Place, cross_menus, launch, prepare};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(library) = emulator::find() else { return };
+    let go = &|| true;
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let bases = one_per_theme(&rom);
+        let extras = added_tracks(&rom, &bases);
+        let extras: Vec<_> = extras.into_iter().enumerate().map(|(i, e)| smk_core::extra::Extra { slot: i, ..e }).collect();
+        let arena = kind.is_deluxe().then(Arena::koopa_island);
+        let new = rom.build(contents(&extras, arena.as_ref(), &[])).unwrap();
+        if let Ok(d) = std::env::var("SMK_OUT") { std::fs::write(format!("{d}/added_{kind:?}.sfc"), &new).unwrap(); }
+        let check = |core: &Core, level: &level::Level, prix: bool, what: &str| {
+            assert_eq!(core.peek(0x126), level.theme, "{what}");
+            let word = |a: usize| core.peek(a) as i32 | (core.peek(a + 1) as i32) << 8;
+            let mut karts: Vec<_> = (0..if prix { 8 } else { 1 }).map(|n| (word(0x1018 + 0x100 * n), word(0x101c + 0x100 * n))).collect();
+            karts.sort_by_key(|k| k.1);
+            assert_eq!(karts, if prix { level.route.starts.karts() } else { vec![level.route.starts.alone().unwrap()] }, "{what}");
+            same_areas(core, &level.route, what);
+            let map = if prix { level.with_items(&rom) } else { level.map.clone() };
+            let wrong = map.iter().enumerate().filter(|(i, t)| core.peek(0x1_0000 + i) != **t).count();
+            assert!(wrong < 64, "{what}: {wrong} tiles differ");
+        };
+        let mut data = new.clone();
+        let place = |index: usize, prix: bool| Place::Added { index, base: extras[index].base, prix };
+        prepare(&mut data, kind, place(0, false));
+        let mut core = Core::start(&library, data).unwrap();
+        cross_menus(&mut core, kind, place(0, false), go).unwrap();
+        let menu = core.save().unwrap();
+        for (i, e) in extras.iter().enumerate() {
+            let what = format!("{kind:?} added {i}");
+            assert!(core.restore(&menu));
+            launch(&mut core, place(i, false), go).unwrap_or_else(|e| panic!("{what}: {e}"));
+            check(&core, &e.level, false, &what);
+            assert!(core.restore(&menu));
+            launch(&mut core, Place::Race(e.base), go).unwrap_or_else(|e| panic!("{what}, base: {e}"));
+        }
+        drop(core);
+        for i in (0..extras.len()).step_by(if kind.is_deluxe() { 5 } else { 3 }) {
+            let what = format!("{kind:?} added {i}, Grand Prix");
+            let mut data = new.clone();
+            prepare(&mut data, kind, place(i, true));
+            let mut core = Core::start(&library, data).unwrap();
+            cross_menus(&mut core, kind, place(i, true), go).unwrap();
+            launch(&mut core, place(i, true), go).unwrap_or_else(|e| panic!("{what}: {e}"));
+            check(&core, &extras[i].level, true, &what);
+            let mut best = 0;
+            for _ in 0..3000 {
+                core.run([0, 0], false);
+                best = best.max((1..8).map(|k| core.peek(0x10c1 + 0x100 * k) & 0x7f).min().unwrap());
+            }
+            core.take_sound();
+            eprintln!("{what}: lap counters {:?}", (0..8).map(|k| core.peek(0x10c1 + 0x100 * k)).collect::<Vec<_>>());
+        }
+    }
+}
+#[test]
+fn added_original_us() {
+    added_tracks_are_driven(Kind::OriginalUs);
+}
+#[test]
+fn added_original_eu() {
+    added_tracks_are_driven(Kind::OriginalEu);
+}
+#[test]
+fn added_deluxe_us() {
+    added_tracks_are_driven(Kind::DeluxeUs);
+}
+#[test]
+fn added_deluxe_eu() {
+    added_tracks_are_driven(Kind::DeluxeEu);
+}
+
+/// The ready-made tracks: they are drawn without a defect, and the computer karts go round them, on the road.
+fn gallery_is_driven(wanted: Kind, half: usize) {
+    use smk_core::gallery;
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let mut sky = vec![];
+        let levels: Vec<_> = std::thread::scope(|s| {
+            let work: Vec<_> = gallery::TRACKS.iter().skip(half * 5).take(5).map(|m| { let rom = &rom; s.spawn(move || gallery::draw(rom, m).unwrap_or_else(|e| panic!("{}: {e}", m.name))) }).collect();
+            work.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        (0..gallery::SKIES.len()).for_each(|k| sky.push(gallery::sky(&rom, k).unwrap()));
+        let extras: Vec<_> = gallery::TRACKS.iter().skip(half * 5).zip(levels).enumerate().map(|(slot, (m, mut level))| {
+            m.sky.iter().for_each(|k| level.background = smk_core::background::custom(*k));
+            smk_core::extra::Extra { name: m.name.into(), slot, base: gallery::base(&rom, m.theme).unwrap(), obstacles: false, level }
+        }).collect();
+        let new = rom.build(contents(&extras, None, &sky)).unwrap();
+        added_are_driven(&rom, kind, new, &extras, 90);
+    }
+}
+
+/// The computer karts go round the added tracks of a ROM, on the road.
+fn added_are_driven(rom: &Rom, kind: Kind, new: Vec<u8>, extras: &[smk_core::extra::Extra], on_road: i32) {
+    use smk_core::emulator::{self, Core};
+    use smk_core::test_drive::{Place, cross_menus, launch, prepare};
+    use smk_core::theme;
+    let Some(library) = emulator::find() else { return };
+    for (index, e) in extras.iter().enumerate() {
+        let th = theme::load(rom, e.level.theme, e.level.theme).unwrap();
+        let errors: Vec<_> = level::check(&e.level, rom, &th).into_iter().filter(|i| i.severity == level::Severity::Error).map(|i| i.text).collect();
+        assert!(errors.is_empty(), "{}: {errors:?}", e.name);
+        let place = Place::Added { index, base: e.base, prix: true };
+        let mut data = new.clone();
+        prepare(&mut data, kind, place);
+        let mut core = Core::start(&library, data).unwrap();
+        cross_menus(&mut core, kind, place, &|| true).unwrap();
+        launch(&mut core, place, &|| true).unwrap();
+        let word = |core: &Core, a: usize| core.peek(a) as i32 | (core.peek(a + 1) as i32) << 8;
+        let (mut on, mut all) = (0, 0);
+        let first: Vec<u8> = (1..8).map(|k| core.peek(0x10c1 + 0x100 * k) & 0x7f).collect();
+        for f in 0..5400 {
+            core.run([0, 0], false);
+            if f % 10 == 0 && f > 600 {
+                for k in 1..8 {
+                    let s = e.level.tile(word(&core, 0x1018 + 0x100 * k) / 8, word(&core, 0x101c + 0x100 * k) / 8).map(|t| th.surface[t as usize]);
+                    all += 1;
+                    if !s.is_some_and(|s| theme::is_road(s) || (0x10..0x20).contains(&s)) && std::env::var("SMK_DEBUG").is_ok() { eprintln!("off {f} kart {k} at {} {}", word(&core, 0x1018 + 0x100 * k) / 8, word(&core, 0x101c + 0x100 * k) / 8); }
+                    on += s.is_some_and(|s| theme::is_road(s) || (0x10..0x20).contains(&s)) as i32;
+                }
+            }
+            if f % 600 == 0 { core.take_sound(); }
+        }
+        let laps: Vec<u8> = (1..8).map(|k| core.peek(0x10c1 + 0x100 * k) & 0x7f).collect();
+        eprintln!("{kind:?} {}: laps {first:?} -> {laps:?} in 90 s, {} % on the road", e.name, 100 * on / all);
+        assert!(laps.iter().all(|&l| (2..100).contains(&l)) && 100 * on > on_road * all, "{kind:?} {}", e.name);
+    }
+}
+
+/// A star with sharp points, where the two sides of a bend touch: it can be drawn and driven. Real shortcuts are refused, with their place.
+#[test]
+fn sharp_bends() {
+    use smk_core::{borders::Lessons, circuit::{self, Plan}, elements, theme};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let star = [(47.3, 13.7), (60.5, 47.6), (112.7, 14.8), (102.5, 66.9), (102.9, 116.3), (71.5, 74.9), (40.0, 110.0), (32.6, 63.4), (20.1, 40.0)];
+    for (kind, data) in roms().into_iter().filter(|r| matches!(r.0, Kind::OriginalUs | Kind::DeluxeEu)) {
+        let rom = Rom::parse(data).unwrap();
+        let extras: Vec<_> = std::thread::scope(|s| {
+            let work: Vec<_> = [0x02u8, 0x04, 0x06, 0x0a].into_iter().enumerate().map(|(slot, t)| { let rom = &rom; s.spawn(move || {
+                let th = theme::load(rom, t, t).unwrap();
+                let (roads, grounds) = circuit::grounds(rom, t, &Lessons::load(rom, t, &th).unwrap()).unwrap();
+                let plan = Plan { points: star.to_vec(), round: true, width: 11.0, ..Plan::simple(t, roads[0], grounds[0]) };
+                let (level, failed) = circuit::draw(rom, &elements::load(rom, t).unwrap(), &circuit::base_of(rom, t).unwrap(), &plan).unwrap();
+                eprintln!("{kind:?} star {t}: {failed:?}");
+                if let Ok(d) = std::env::var("SMK_OUT") {
+                    image::save_buffer(format!("{d}/star_{kind:?}_{t}.png"), &level.draw(rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
+                }
+                assert!(failed.len() < 2);
+                smk_core::extra::Extra { name: format!("STAR {t}"), slot, base: smk_core::gallery::base(rom, t).unwrap(), obstacles: false, level }
+            }) }).collect();
+            work.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let new = rom.build(contents(&extras, None, &[])).unwrap();
+        // So sharp that the karts cut the corners a little
+        added_are_driven(&rom, kind, new, &extras, 80);
+    }
+    let plan = |points: &[(f32, f32)]| Plan { points: points.to_vec(), round: true, width: 11.0, ..Plan::simple(2, 0, 1) };
+    let pinched = plan(&[(20.0, 20.0), (64.0, 58.0), (108.0, 20.0), (108.0, 108.0), (64.0, 66.0), (20.0, 108.0)]);
+    let place = circuit::check(&pinched).unwrap_err().place.unwrap();
+    assert!((place.0 - 64.0).abs() < 8.0 && (place.1 - 62.0).abs() < 8.0, "{place:?}");
+    assert!(circuit::check(&plan(&[(3.0, 20.0), (108.0, 20.0), (108.0, 108.0), (3.0, 108.0)])).unwrap_err().place.is_some());
+}
+
+#[test]
+fn gallery_original_us_0() {
+    gallery_is_driven(Kind::OriginalUs, 0);
+}
+#[test]
+fn gallery_original_us_1() {
+    gallery_is_driven(Kind::OriginalUs, 1);
+}
+#[test]
+fn gallery_original_eu_0() {
+    gallery_is_driven(Kind::OriginalEu, 0);
+}
+#[test]
+fn gallery_original_eu_1() {
+    gallery_is_driven(Kind::OriginalEu, 1);
+}
+#[test]
+fn gallery_deluxe_us_0() {
+    gallery_is_driven(Kind::DeluxeUs, 0);
+}
+#[test]
+fn gallery_deluxe_us_1() {
+    gallery_is_driven(Kind::DeluxeUs, 1);
+}
+#[test]
+fn gallery_deluxe_eu_0() {
+    gallery_is_driven(Kind::DeluxeEu, 0);
+}
+#[test]
+fn gallery_deluxe_eu_1() {
+    gallery_is_driven(Kind::DeluxeEu, 1);
+}
+
+/// A picture becomes a layer: right size, alike to the picture, and within what the game can load.
+#[test]
+fn pictures_become_landscapes() {
+    use smk_core::background::{self, HEIGHT, Layer, Sky, TILES_MAX};
+    for (kind, data) in roms() {
+        let rom = Rom::parse(data).unwrap();
+        let sky = Sky::load(&rom, 4).unwrap();
+        for layer in [Layer::Near, Layer::Far] {
+            let wide = 8 * layer.width();
+            // Hills of several colours under a transparent sky, never twice the same
+            let picture: Vec<[u8; 4]> = (0..wide * HEIGHT).map(|i| {
+                let (x, y) = ((i % wide) as f32, (i / wide) as f32);
+                let hill = 12.0 + 6.0 * (x / 21.0).sin() + 4.0 * (x / 57.0).cos();
+                if y < hill { [0; 4] } else { [(60.0 + x / 8.0) as u8, (y * 9.0) as u8, 40, 255] }
+            }).collect();
+            let new = sky.import(layer, &picture).unwrap();
+            assert_eq!(new.count(), TILES_MAX);
+            let used = new.uses();
+            assert!(used[TILES_MAX..].iter().all(|&n| n == 0));
+            let (mut gap, mut solid, mut edge) = (0i64, 0i64, 0);
+            for i in 0..wide * HEIGHT {
+                let (x, y) = (i % wide, i / wide);
+                let c = new.pixels(layer, new.cell(layer, x / 8, y / 8))[y % 8 * 8 + x % 8];
+                edge += ((c != 0) != (picture[i][3] != 0)) as usize;
+                if c != 0 && picture[i][3] != 0 {
+                    let rgb = new.rgb(c);
+                    gap += (0..3).map(|k| (rgb[k] as i64 - picture[i][k] as i64).abs()).sum::<i64>();
+                    solid += 3;
+                }
+            }
+            eprintln!("{kind:?} {layer:?}: mean gap {}, {edge} pixels of {} on the wrong side", gap / solid, wide * HEIGHT);
+            assert!(gap / solid < 24 && edge * 12 < wide * HEIGHT);
+            // The other layer looks the same.
+            let other = if layer == Layer::Near { Layer::Far } else { Layer::Near };
+            assert!(new.draw_over(vec![[0; 3]; 1024 * HEIGHT], &[other]) == sky.draw_over(vec![[0; 3]; 1024 * HEIGHT], &[other]));
+            let mut level = rom.track(7).unwrap();
+            level.background = background::custom(0);
+            let out = rom.build(smk_core::rom::Contents { tracks: &[(7, &level)], ..contents(&[], None, std::slice::from_ref(&new)) }).unwrap();
+            assert!(Rom::parse(out).unwrap().landscapes == [new]);
+        }
+        assert!(sky.import(Layer::Near, &[[0; 4]; 10]).is_err());
+    }
+}
+
+/// An added landscape in the emulator: its tiles and its colours are those that the game shows.
+fn own_landscape_is_shown(wanted: Kind) {
+    use smk_core::background::{self, HEIGHT, Layer, Sky, WIDTH};
+    use smk_core::emulator::{self, Core};
+    use smk_core::test_drive::{Place, go_to};
+    let _turn = ONE_GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(library) = emulator::find() else { return };
+    for (kind, data) in roms().into_iter().filter(|r| r.0 == wanted) {
+        let rom = Rom::parse(data).unwrap();
+        let wide = WIDTH;
+        let picture: Vec<[u8; 4]> = (0..wide * HEIGHT).map(|i| match (i % wide / 32 % 2, i / wide) { (_, 0..8) => [0; 4], (0, _) => [248, 0, 248, 255], _ => [0, 248, 0, 255] }).collect();
+        let mut sky = Sky::load(&rom, 2).unwrap().import(Layer::Near, &picture).unwrap();
+        sky.palette[0] = background::snes([248, 248, 0]);
+        // On a ground that has another landscape
+        let mut level = rom.track(19).unwrap();
+        level.background = background::custom(0);
+        let new = rom.build(smk_core::rom::Contents { tracks: &[(19, &level)], ..contents(&[], None, &[sky]) }).unwrap();
+        let mut core = Core::start(&library, new).unwrap();
+        go_to(&mut core, kind, Place::Race(19), &|| true).unwrap();
+        for f in 0..400 { core.run([0, 0], f == 399); }
+        core.take_sound();
+        let f = core.frame();
+        let count = |c: [bool; 3]| f.pixels.iter().filter(|p| (0..3).all(|k| (p[k] > 200) == c[k] && (p[k] > 200 || p[k] < 60))).count();
+        let (pink, yellow) = (count([true, false, true]), count([true, true, false]));
+        eprintln!("{kind:?}: {pink} pink, {yellow} yellow of {}", f.pixels.len());
+        assert!(20 * pink > f.pixels.len() / 10 && yellow > 200, "{kind:?}");
+    }
+}
+#[test]
+fn landscape_original_us() {
+    own_landscape_is_shown(Kind::OriginalUs);
+}
+#[test]
+fn landscape_original_eu() {
+    own_landscape_is_shown(Kind::OriginalEu);
+}
+#[test]
+fn landscape_deluxe_us() {
+    own_landscape_is_shown(Kind::DeluxeUs);
+}
+#[test]
+fn landscape_deluxe_eu() {
+    own_landscape_is_shown(Kind::DeluxeEu);
+}
+
+/// "Draw natural borders": nothing changes on the tracks of the game; a square painted by hand gets borders.
+#[test]
+fn borders_painted_by_hand() {
+    use smk_core::{borders::Lessons, circuit, level::SIZE, theme};
+    for (kind, data) in roms().into_iter().filter(|r| matches!(r.0, Kind::OriginalUs | Kind::DeluxeUs)) {
+        let rom = Rom::parse(data).unwrap();
+        let bases: Vec<_> = one_per_theme(&rom).into_iter().filter(|&b| ![theme::BEACH, circuit::RAINBOW].contains(&rom.data[rom.tables.track_themes + b])).take(7).collect();
+        std::thread::scope(|s| bases.iter().for_each(|&b| { let rom = &rom; s.spawn(move || {
+            let level = rom.track(b).unwrap();
+            let th = theme::load(rom, level.theme, level.theme).unwrap();
+            let les = Lessons::load(rom, level.theme, &th).unwrap();
+            let same = les.finish(&level.map, &th);
+            assert!(same.changed == 0 && same.failed.is_empty(), "{kind:?} track {b}: {} {:?}", same.changed, same.failed);
+            let (roads, grounds) = circuit::grounds(rom, level.theme, &les).unwrap();
+            let map: Vec<u8> = (0..SIZE * SIZE).map(|i| {
+                let (x, y) = (i % SIZE, i / SIZE);
+                les.texture(if (32..64).contains(&x) && (40..72).contains(&y) { roads[0] } else { grounds[0] }, x, y).unwrap()
+            }).collect();
+            let out = les.finish(&map, &th);
+            eprintln!("{kind:?} {}: {} tiles changed, failed {:?}", theme::name(level.theme), out.changed, out.failed);
+            assert!(out.changed > 60 && out.failed.len() < 2);
+            // Painted ground stays, away from the border
+            assert!((44..60).all(|y| (36..60).all(|x| les.kind(out.map[y * SIZE + x]) == les.kind(map[y * SIZE + x]))));
+            // A track with its finish line has nothing left to finish.
+            let (l, failed) = circuit::draw(rom, &smk_core::elements::load(rom, level.theme).unwrap(), &circuit::base_of(rom, level.theme).unwrap(), &circuit::Plan::simple(level.theme, roads[0], grounds[0])).unwrap();
+            let again = les.finish(&l.map, &th);
+            assert!(!failed.is_empty() || again.failed.is_empty(), "{kind:?} {}: {:?}", theme::name(level.theme), again.failed);
+        }); }));
+    }
+}
+
+/// The loop that a new track begins with, in every theme
+#[test]
+fn a_loop_in_every_theme() {
+    use smk_core::{borders::Lessons, circuit::{self, Plan}, elements, theme};
+    for (kind, data) in roms().into_iter().filter(|r| matches!(r.0, Kind::DeluxeUs)) {
+        let rom = Rom::parse(data).unwrap();
+        std::thread::scope(|s| (0..rom.tables.themes as u8).map(|n| 2 * n).filter(|&t| t != circuit::RAINBOW).for_each(|t| { let rom = &rom; s.spawn(move || {
+            let from = std::time::Instant::now();
+            let th = theme::load(rom, t, t).unwrap();
+            let (roads, grounds) = circuit::grounds(rom, t, &Lessons::load(rom, t, &th).unwrap()).unwrap();
+            assert!(!roads.is_empty() && !grounds.is_empty(), "{kind:?} {t}: {roads:x?} {grounds:x?}");
+            let (l, failed) = circuit::draw(rom, &elements::load(rom, t).unwrap(), &circuit::base_of(rom, t).unwrap(), &Plan::simple(t, roads[0], grounds[0])).unwrap();
+            eprintln!("loop {t}: roads {roads:x?}, around {grounds:x?}, failed {failed:?}, {:.1} s", from.elapsed().as_secs_f32());
+            // Some themes of Deluxe only have walls for a few shapes: the rest is left to the user.
+            assert!(failed.is_empty() || t >= 0x10, "{t}: {failed:?}");
+            let wrong: Vec<_> = level::check(&l, rom, &th).into_iter().chain(smk_core::route::check(&l, &th)).filter(|i| i.severity == Severity::Error).map(|i| i.text).collect();
+            assert!(wrong.is_empty(), "{t}: {wrong:?}");
+            if let Ok(d) = std::env::var("SMK_OUT") {
+                image::save_buffer(format!("{d}/loop_{t}.png"), &l.draw(rom, &th, true).concat(), 1024, 1024, image::ColorType::Rgb8).unwrap();
+            }
+        }); }));
     }
 }

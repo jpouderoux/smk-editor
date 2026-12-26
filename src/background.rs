@@ -44,7 +44,11 @@ pub struct Sky {
 }
 
 impl Sky {
+    /// `theme`: a theme, or an added landscape (see [`custom`]).
     pub fn load(rom: &Rom, theme: u8) -> Result<Sky, String> {
+        if let Some(k) = custom_index(theme) {
+            return rom.landscapes.get(k).cloned().ok_or_else(|| format!("there is no added background {}", k + 1));
+        }
         let mut layout = unpacked(rom, rom.tables.background_layout, theme)?;
         layout.resize(1536, 0);
         let mut sky = Sky { tiles: unpacked(rom, rom.tables.background, theme)?, layout, palette: colours(rom, theme)? };
@@ -115,6 +119,174 @@ impl Sky {
         }
         out
     }
+    /// Colour number (0: transparent) of a pixel of a tile
+    pub fn pixel(&self, tile: usize, x: usize, y: usize) -> u8 {
+        let g = &self.tiles[16 * tile + 2 * y..16 * tile + 2 * y + 2];
+        (g[0] >> (7 - x) & 1) | (g[1] >> (7 - x) & 1) << 1
+    }
+    pub fn set_pixel(&mut self, tile: usize, x: usize, y: usize, v: u8) {
+        for k in 0..2 {
+            let b = &mut self.tiles[16 * tile + 2 * y + k];
+            *b = *b & !(0x80 >> x) | (v >> k & 1) << (7 - x);
+        }
+    }
+    /// How many cells show each tile
+    pub fn uses(&self) -> [usize; 256] {
+        let mut out = [0; 256];
+        for layer in [Layer::Near, Layer::Far] {
+            for i in 0..ROWS * layer.width() {
+                out[self.cell(layer, i % layer.width(), i / layer.width())[0] as usize] += 1;
+            }
+        }
+        out
+    }
+
+    /// Replace a layer by a picture (RGBA, 8 * `layer.width()` x HEIGHT pixels), with 8 groups of 3 colours and the
+    /// tiles that the other layer leaves: what is alike is merged.
+    pub fn import(&self, layer: Layer, picture: &[[u8; 4]]) -> Result<Sky, String> {
+        let wide = 8 * layer.width();
+        if picture.len() != wide * HEIGHT {
+            return Err(format!("the picture must be {wide} x {HEIGHT} pixels"));
+        }
+        let mut out = self.clone().own()?;
+        // The colours of the console: 5 bits per channel
+        let colour = |p: &[u8; 4]| (p[3] >= 128).then(|| crate::theme::rgb(snes([p[0], p[1], p[2]])).map(|v| v as i32));
+        let cells: Vec<Vec<Option<[i32; 3]>>> = (0..ROWS * layer.width())
+            .map(|i| (0..64).map(|k| colour(&picture[(i / layer.width() * 8 + k / 8) * wide + i % layer.width() * 8 + k % 8])).collect())
+            .collect();
+        let far = |a: [i32; 3], b: [i32; 3]| (0..3).map(|k| (a[k] - b[k]).pow(2) * [3, 5, 2][k]).sum::<i32>();
+        let nearest = |c: [i32; 3], p: &[[i32; 3]]| (0..p.len()).map(|k| (far(c, p[k]), k)).min().unwrap_or((i32::MAX / 256, 0));
+        let error = |cell: &[Option<[i32; 3]>], p: &[[i32; 3]]| cell.iter().flatten().map(|&c| nearest(c, p).0 as i64).sum::<i64>();
+        // Three colours that suit some pixels
+        let three = |pixels: &[[i32; 3]]| -> Vec<[i32; 3]> {
+            let mut p: Vec<[i32; 3]> = pixels.iter().take(1).copied().collect();
+            while p.len() < 3 && !p.is_empty() {
+                p.push(*pixels.iter().max_by_key(|&&c| nearest(c, &p).0).unwrap());
+            }
+            for _ in 0..8 {
+                let mut sum = vec![[0i64; 4]; p.len()];
+                for &c in pixels {
+                    let s = &mut sum[nearest(c, &p).1];
+                    (0..3).for_each(|k| s[k] += c[k] as i64);
+                    s[3] += 1;
+                }
+                for (c, s) in p.iter_mut().zip(&sum).filter(|c| c.1[3] > 0) {
+                    *c = std::array::from_fn(|k| (s[k] / s[3]) as i32);
+                }
+            }
+            p
+        };
+        // Eight groups of colours: each cell uses the best one, then each group is adjusted to its cells.
+        let solid: Vec<usize> = (0..cells.len()).filter(|&i| cells[i].iter().any(Option::is_some)).collect();
+        let pixels = |list: &[usize]| list.iter().flat_map(|&i| cells[i].iter().flatten().copied()).collect::<Vec<_>>();
+        let mut groups: Vec<Vec<[i32; 3]>> = vec![];
+        while groups.len() < 8 {
+            let worst = solid.iter().copied().max_by_key(|&i| groups.iter().map(|g| error(&cells[i], g)).min().unwrap_or(i64::MAX));
+            groups.push(worst.map_or(vec![[0; 3]; 3], |i| three(&pixels(&[i]))));
+        }
+        let best = |i: usize, groups: &[Vec<[i32; 3]>]| (0..8).min_by_key(|&g| error(&cells[i], &groups[g])).unwrap();
+        for _ in 0..6 {
+            let owner: Vec<(usize, usize)> = solid.iter().map(|&i| (best(i, &groups), i)).collect();
+            for (g, colours) in groups.iter_mut().enumerate() {
+                let own: Vec<usize> = owner.iter().filter(|o| o.0 == g).map(|o| o.1).collect();
+                if !own.is_empty() {
+                    *colours = three(&pixels(&own));
+                }
+            }
+        }
+        // From dark to light, so that alike tiles have alike numbers
+        groups.iter_mut().for_each(|g| g.sort_by_key(|c| c[0] * 3 + c[1] * 5 + c[2] * 2));
+        type Tile = [u8; 64];
+        let drawn: Vec<(usize, Tile)> = cells.iter().enumerate().map(|(i, cell)| {
+            let g = best(i, &groups);
+            (g, std::array::from_fn(|k| cell[k].map_or(0, |c| nearest(c, &groups[g]).1 as u8 + 1)))
+        }).collect();
+
+        // The tiles: an empty one, those of the other layer, then these ones
+        let other = if layer == Layer::Near { Layer::Far } else { Layer::Near };
+        let read = |n: usize| -> Tile { std::array::from_fn(|k| if n < self.count() { self.pixel(n, k % 8, k / 8) } else { 0 }) };
+        let mut tiles: Vec<Tile> = vec![[0; 64]];
+        let number = |t: Tile, tiles: &mut Vec<Tile>| tiles.iter().position(|o| *o == t).unwrap_or_else(|| { tiles.push(t); tiles.len() - 1 });
+        let kept: Vec<(usize, usize, u8, usize)> = (0..ROWS * other.width()).map(|i| {
+            let (x, y) = (i % other.width(), i / other.width());
+            let [t, look] = self.cell(other, x, y);
+            (x, y, look, number(read(t as usize), &mut tiles))
+        }).collect();
+        if tiles.len() >= TILES_MAX {
+            return Err("the other layer already uses all the tiles: simplify it first".into());
+        }
+        let turned = |t: &Tile, flip: u8| -> Tile { std::array::from_fn(|k| t[k ^ if flip & 0x40 != 0 { 7 } else { 0 } ^ if flip & 0x80 != 0 { 56 } else { 0 }]) };
+        const FLIPS: [u8; 4] = [0, 0x40, 0x80, 0xc0];
+        let gap = |a: &Tile, b: &Tile| (0..64).map(|k| match (a[k], b[k]) { (0, 0) => 0, (0, _) | (_, 0) => 6, (x, y) => (x as i64 - y as i64).pow(2) }).sum::<i64>();
+        let fixed = tiles.len();
+        let mut count = vec![usize::MAX; fixed];
+        let mut place: Vec<(usize, u8)> = vec![];
+        for (_, t) in &drawn {
+            let found = FLIPS.iter().find_map(|&f| tiles.iter().position(|o| *o == turned(t, f)).map(|n| (n, f)));
+            let (n, f) = found.unwrap_or_else(|| { tiles.push(*t); count.push(0); (tiles.len() - 1, 0) });
+            count[n] = count[n].saturating_add(1);
+            place.push((n, f));
+        }
+        // Too many: the least useful ones become their nearest neighbour.
+        let mut alive: Vec<bool> = vec![true; tiles.len()];
+        let mut close: Vec<(i64, usize, u8)> = vec![(0, usize::MAX, 0); tiles.len()];
+        while alive.iter().filter(|a| **a).count() > TILES_MAX {
+            for i in (fixed..tiles.len()).filter(|&i| alive[i]) {
+                if close[i].1 == usize::MAX || !alive[close[i].1] {
+                    let all = (0..tiles.len()).filter(|&j| j != i && alive[j]).flat_map(|j| FLIPS.map(|f| (j, f)));
+                    close[i] = all.map(|(j, f)| (gap(&turned(&tiles[i], f), &tiles[j]), j, f)).min().unwrap();
+                }
+            }
+            let i = (fixed..tiles.len()).filter(|&i| alive[i]).min_by_key(|&i| close[i].0 * count[i] as i64).unwrap();
+            let (_, j, f) = close[i];
+            alive[i] = false;
+            count[j] = count[j].saturating_add(count[i]);
+            place.iter_mut().filter(|p| p.0 == i).for_each(|p| *p = (j, p.1 ^ f));
+        }
+        let mut index = vec![0; tiles.len()];
+        let mut data = vec![0; 16 * TILES_MAX];
+        std::mem::swap(&mut out.tiles, &mut data);
+        for (n, i) in (0..tiles.len()).filter(|&i| alive[i]).enumerate() {
+            index[i] = n;
+            (0..64).for_each(|k| out.set_pixel(n, k % 8, k / 8, tiles[i][k]));
+        }
+        // The row that is never seen
+        (0..1536).step_by(2).filter(|a| a / 64 % 4 == 0).for_each(|a| out.layout[a] = 0);
+        let bits = self.cell(layer, 0, 0)[1] & 0x23;
+        for (x, y, look, n) in kept {
+            out.set(other, x, y, [index[n] as u8, look]);
+        }
+        for (i, ((n, flip), (g, _))) in place.into_iter().zip(&drawn).enumerate() {
+            out.set(layer, i % layer.width(), i / layer.width(), [index[n] as u8, bits | (*g as u8) << 2 | flip]);
+        }
+        for (g, colours) in groups.iter().enumerate() {
+            for (k, c) in colours.iter().enumerate() {
+                out.palette[layer.base() + 4 * g + k + 1] = snes(c.map(|v| v as u8));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ready to be an added landscape: only its own colours, and room for all the tiles
+    pub fn own(mut self) -> Result<Sky, String> {
+        if self.count() > TILES_MAX {
+            return Err(format!("this background has more than {TILES_MAX} tiles"));
+        }
+        self.tiles.resize(16 * TILES_MAX, 0);
+        self.palette.resize(256, 0);
+        (1..256).filter(|c| !(64..128).contains(c)).for_each(|c| self.palette[c] = 0);
+        Ok(self)
+    }
+    /// The same in another light: colour of the sky, share of red, green and blue kept by the rest
+    pub fn lit(&self, sky: [u8; 3], light: [f32; 3]) -> Result<Sky, String> {
+        let mut out = self.clone().own()?;
+        for c in 64..128 {
+            let rgb = out.rgb(c);
+            out.palette[c] = snes(std::array::from_fn(|k| (rgb[k] as f32 * light[k]).round() as u8));
+        }
+        out.palette[0] = snes(sky);
+        Ok(out)
+    }
     /// Data for the ROM
     pub(crate) fn pack_layout(&self) -> Vec<u8> {
         crate::codec::compress(&self.layout)
@@ -124,13 +296,47 @@ impl Sky {
     }
 }
 
-const MAGIC: &[u8; 8] = b"SMKBG1\0\0";
+/// RGB to SNES colour
+pub fn snes(rgb: [u8; 3]) -> u16 {
+    rgb.iter().enumerate().fold(0, |c, (k, v)| c | ((*v as u16 + 4) / 8).min(31) << (5 * k))
+}
+
+/// Landscapes added to those of the game: their numbers follow those of the themes.
+pub const CUSTOM_MAX: usize = 16;
+/// Tiles that the game can load for a landscape
+pub const TILES_MAX: usize = 48;
+const FIRST_CUSTOM: u8 = 0x80;
+
+/// Number of an added landscape, used like that of a theme
+pub fn custom(index: usize) -> u8 {
+    FIRST_CUSTOM + 2 * index as u8
+}
+pub fn custom_index(number: u8) -> Option<usize> {
+    (number >= FIRST_CUSTOM).then(|| (number - FIRST_CUSTOM) as usize / 2)
+}
+
+/// First version, without added landscapes nor tracks
+const MAGIC_1: &[u8; 8] = b"SMKBG1\0\0";
+const CODE_1: usize = TABLE + 2 * (ARENA + 1);
+const MAGIC: &[u8; 8] = b"SMKBG2\0\0";
 /// Entry of the additional arena, after those of the 122 tracks.
 pub const ARENA: usize = 122;
-const ENTRIES: usize = 123;
+/// The added tracks come next.
+pub(crate) const EXTRAS: usize = ARENA + 1;
+const EXTRAS_MAX: usize = 25;
+const ENTRIES: usize = EXTRAS + EXTRAS_MAX;
 /// Magic number, length of the block, then one word per entry: address of its data in the bank.
 const TABLE: usize = 10;
-const CODE: usize = TABLE + 2 * ENTRIES;
+/// Track of the game used as a base by each added track
+const BASES: usize = TABLE + 2 * ENTRIES;
+/// Addresses of the pictures, then of the layouts: 17 themes at most, then the added landscapes
+const THEMES: usize = 17;
+const PICTURES: usize = BASES + EXTRAS_MAX;
+const LAYOUTS: usize = PICTURES + 3 * (THEMES + CUSTOM_MAX);
+/// Added landscapes: how many, place of their colours in the block (number 0, then the 64 of the two layers)
+const CUSTOMS: usize = LAYOUTS + 3 * (THEMES + CUSTOM_MAX);
+const CODE: usize = CUSTOMS + 3;
+const COLOURS: usize = 65;
 /// The track keeps the landscape of its theme.
 const NONE: u16 = 0xffff;
 
@@ -204,11 +410,36 @@ fn originals(rom: &Rom) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
-/// Block written by a previous export. The first hook calls the start of its code.
-fn installed(rom: &Rom) -> Option<usize> {
+/// Block written by a previous export, and whether it is of the first version. The first hook calls the start of its code.
+fn installed(rom: &Rom) -> Option<(usize, bool)> {
     let at = hooks(rom.kind).pictures;
-    let block = rom.pointer(at + 1).checked_sub(CODE)?;
-    (rom.data[at] == 0x22 && rom.data.get(block..block + 8)? == MAGIC).then_some(block)
+    [(CODE, MAGIC), (CODE_1, MAGIC_1)].into_iter().find_map(|(code, magic)| {
+        let block = rom.pointer(at + 1).checked_sub(code)?;
+        (rom.data[at] == 0x22 && rom.data.get(block..block + 8)? == magic).then_some((block, magic == MAGIC_1))
+    })
+}
+
+/// The added landscapes of the ROM
+pub(crate) fn read_customs(rom: &Rom) -> Result<Vec<Sky>, String> {
+    let Some((block, false)) = installed(rom) else { return Ok(vec![]) };
+    let colours = block + rom.word(block + CUSTOMS + 1) as usize;
+    let unpack = |table: usize, k: usize| Ok::<_, String>(decompress(&rom.data, rom.pointer(block + table + 3 * (THEMES + k)))?.0);
+    (0..(rom.data[block + CUSTOMS] as usize).min(CUSTOM_MAX))
+        .map(|k| {
+            let at = colours + 2 * COLOURS * k;
+            if at + 2 * COLOURS > rom.data.len() {
+                return Err("damaged background".into());
+            }
+            let mut palette = vec![0; 256];
+            palette[0] = rom.word(at);
+            (1..COLOURS).for_each(|i| palette[63 + i] = rom.word(at + 2 * i));
+            let mut layout = unpack(LAYOUTS, k)?;
+            layout.resize(1536, 0);
+            let mut tiles = unpack(PICTURES, k)?;
+            tiles.resize(16 * TILES_MAX, 0);
+            Ok(Sky { tiles, layout, palette })
+        })
+        .collect()
 }
 
 /// Whether the ground takes some colours that this landscape needs. The ground wins.
@@ -219,9 +450,20 @@ pub fn clash(rom: &Rom, ground: u8, sky: u8) -> Result<bool, String> {
 
 /// Theme whose landscape is used by a track (or by [`ARENA`]), if it is not its own.
 pub fn read(rom: &Rom, entry: usize) -> Option<u8> {
-    let block = installed(rom)?;
+    let (block, _) = installed(rom).filter(|b| !b.1 || entry < EXTRAS)?;
     let at = rom.word(block + TABLE + 2 * entry);
-    (at != NONE).then(|| (rom.word((block & 0x3f_0000) | at as usize) / 3 * 2) as u8)
+    (at != NONE).then(|| {
+        let n = rom.word((block & 0x3f_0000) | at as usize) as usize / 3;
+        if n < THEMES { 2 * n as u8 } else { custom(n - THEMES) }
+    })
+}
+
+/// Colour of the sky, seen through the transparent pixels of the ground
+pub(crate) fn sky_colour(rom: &Rom, sky: u8) -> Result<u16, String> {
+    match custom_index(sky) {
+        Some(_) => Ok(Sky::load(rom, sky)?.palette[0]),
+        None => Ok(colours(rom, sky.min(2 * rom.tables.themes as u8 - 2))?[0]),
+    }
 }
 
 fn unpacked(rom: &Rom, table: usize, theme: u8) -> Result<Vec<u8>, String> {
@@ -290,30 +532,52 @@ fn assemble(rom: &Rom, base: u32) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
 
     // A = address of the data of the track; equal: none
     let find = here(&c) as u16;
-    let mut skip = vec![];
-    let mut done = None;
+    let mut source = String::from(
+        " lda al EXTRA
+ and i2 00ff
+ beq r game
+ dec a
+ tax
+ lda alX BASES
+ eor al TRACK
+ and i2 00ff
+ bne r game
+ txa
+ clc
+ adc i2 EXTRAS
+ bra r found
+game:
+",
+    );
     if rom.kind.is_deluxe() {
-        c.far(0xaf, crate::arena::FLAG);
-        c.word(0xc9, crate::arena::FLAG_VALUE);
-        skip.push(c.jump(0xd0));
-        c.far(0xaf, TRACK);
-        c.word(0x29, 0x00ff);
-        c.word(0xc9, 0x0017);
-        skip.push(c.jump(0xd0));
-        c.word(0xa9, 2 * ARENA as u16);
-        done = Some(c.jump(0x80));
+        source += "
+ lda al FLAG
+ cmp i2 VALUE
+ bne r track
+ lda al TRACK
+ and i2 00ff
+ cmp i2 0017
+ bne r track
+ lda i2 ARENA
+ bra r found
+track:
+";
     }
-    skip.into_iter().for_each(|s| c.land(s));
-    c.far(0xaf, TRACK);
-    c.word(0x29, 0x00ff);
-    c.op(0x0a, &[]);
-    if let Some(d) = done {
-        c.land(d);
-    }
-    c.op(0xaa, &[]);
-    c.far(0xbf, base + TABLE as u32);
-    c.word(0xc9, NONE);
-    c.op(0x60, &[]);
+    source += "
+ lda al TRACK
+ and i2 00ff
+found:
+ asl a
+ tax
+ lda alX TABLE
+ cmp i2 ffff
+ rts
+";
+    let names = [
+        ("EXTRA", crate::extra::WORD), ("BASES", base + BASES as u32), ("TRACK", TRACK), ("EXTRAS", EXTRAS as u32), ("FLAG", crate::arena::FLAG),
+        ("VALUE", crate::arena::FLAG_VALUE as u32), ("ARENA", ARENA as u32), ("TABLE", base + TABLE as u32),
+    ];
+    c.0.extend(crate::asm65::assemble(&source, here(&c), &names).bytes);
 
     // X = 3 * theme of the landscape
     let index = here(&c) as u16;
@@ -330,12 +594,12 @@ fn assemble(rom: &Rom, base: u32) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     let pictures = here(&c) as u16;
     c.0[first + 1..first + 3].copy_from_slice(&pictures.to_le_bytes());
     c.word(0x20, index);
-    c.pointer(table(t.background));
+    c.pointer(base + PICTURES as u32);
     c.op(0x6b, &[]);
 
     let layout = here(&c);
     c.word(0x20, index);
-    c.pointer(table(t.background_layout));
+    c.pointer(base + LAYOUTS as u32);
     c.op(0x6b, &[]);
 
     let colours = here(&c);
@@ -422,18 +686,22 @@ fn assemble(rom: &Rom, base: u32) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
     (c.0, entries)
 }
 
-/// Write the landscapes (entry, theme of the ground, theme of the landscape); none: the game is as it was.
-pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)]) -> Result<(), String> {
+/// Write the added landscapes (`rom.landscapes`) and those of the tracks (entry, theme of the ground, landscape);
+/// none: the game is as it was. `bases`: for each added track, the track of the game that it uses.
+pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)], bases: &[u8]) -> Result<(), String> {
     let old = originals(rom);
-    if let Some(block) = installed(rom) {
+    if let Some((block, _)) = installed(rom) {
         let len = rom.word(block + 8) as usize;
         rom.data[block..block + len].fill(0);
         for (at, bytes) in &old {
             rom.data[*at..at + bytes.len()].copy_from_slice(bytes);
         }
     }
-    if list.is_empty() {
+    if list.is_empty() && rom.landscapes.is_empty() {
         return Ok(());
+    }
+    if rom.landscapes.len() > CUSTOM_MAX || bases.len() > EXTRAS_MAX {
+        return Err(format!("{CUSTOM_MAX} added backgrounds and {EXTRAS_MAX} added tracks at most"));
     }
     if old.iter().any(|(at, bytes)| &rom.data[*at..at + bytes.len()] != bytes) {
         return Err("the background code of this ROM was changed by another tool".into());
@@ -450,7 +718,8 @@ pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)]) -> Result<(), Strin
                 let at = start + data.len();
                 let look = Sky::load(rom, sky)?;
                 let taken = crate::theme::colours_used(rom, ground)?;
-                data.extend((sky as u16 / 2 * 3).to_le_bytes());
+                let number = custom_index(sky).map_or(sky as usize / 2, |k| THEMES + k);
+                data.extend((3 * number as u16).to_le_bytes());
                 for c in look.colours_used().into_iter().filter(|c| *c < 256 && !taken.contains(c)) {
                     data.extend((2 * c as u16).to_le_bytes());
                     data.extend(look.palette[c].to_le_bytes());
@@ -462,7 +731,27 @@ pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)]) -> Result<(), Strin
         };
         table[entry] = Some(at);
     }
+    let mut packed = vec![];
+    for sky in &rom.landscapes {
+        if sky.count() > TILES_MAX {
+            return Err(format!("{} tiles, the maximum is {TILES_MAX}", sky.count()));
+        }
+        let mut tiles = sky.tiles.clone();
+        tiles.resize(16 * TILES_MAX, 0);
+        packed.push([tiles, sky.layout.clone()].map(|d| {
+            let at = start + data.len();
+            data.extend(crate::codec::compress(&d));
+            at
+        }));
+    }
+    let own_colours = start + data.len();
+    for sky in &rom.landscapes {
+        data.extend([0].into_iter().chain(64..128).flat_map(|c: usize| sky.palette[c].to_le_bytes()));
+    }
     let len = start + data.len();
+    if len > 0xffff {
+        return Err("the added backgrounds are too large".into());
+    }
     let block = rom.allocate(len)?;
     let base = 0xc0_0000 | block as u32;
     let (code, entries) = assemble(rom, base);
@@ -471,8 +760,16 @@ pub(crate) fn write(rom: &mut Rom, list: &[(usize, u8, u8)]) -> Result<(), Strin
     for t in table {
         out.extend(t.map_or(NONE, |at| (block + at) as u16).to_le_bytes());
     }
+    out.extend((0..EXTRAS_MAX).map(|i| bases.get(i).copied().unwrap_or(0xff)));
+    for (i, table) in [rom.tables.background, rom.tables.background_layout].into_iter().enumerate() {
+        out.extend((0..3 * THEMES).map(|b| if b < 3 * rom.tables.themes { rom.data[table + b] } else { 0 }));
+        out.extend((0..CUSTOM_MAX).flat_map(|k| packed.get(k).map_or([0; 4], |p| (base + p[i] as u32).to_le_bytes()).into_iter().take(3)));
+    }
+    out.push(rom.landscapes.len() as u8);
+    out.extend((own_colours as u16).to_le_bytes());
     out.extend(code);
     out.extend(data);
+    debug_assert_eq!(out.len(), len);
     rom.data[block..block + len].copy_from_slice(&out);
     for ((at, bytes), (target, tail)) in old.iter().zip(entries) {
         rom.data[*at..at + bytes.len()].fill(0xea);

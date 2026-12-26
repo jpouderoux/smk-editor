@@ -14,6 +14,13 @@ const SOURCES: [usize; 2] = [6, 13];
 /// Successive attempts: tiles chosen again around a bad joint, smoothing radius, seconds per area.
 const ATTEMPTS: [(i32, i32, f32); 5] = [(7, 0, 2.0), (9, 1, 1.0), (10, 2, 1.0), (12, 3, 1.0), (14, 5, 2.0)];
 
+/// Coasts of more cells than this are drawn in pieces of some side.
+const WHOLE: usize = 2500;
+const PIECE: i32 = 16;
+/// Steps of the solver that take about a second at most, and how much slower a computer may be.
+const STEPS: f32 = 5000.0;
+const PATIENCE: f32 = 8.0;
+
 type Set = u128;
 const fn bit(t: u8) -> Set {
     1 << t
@@ -88,7 +95,7 @@ pub fn solve(rom: &Rom, th: &Theme, map: &[u8]) -> Result<Coast, String> {
             break;
         }
         for area in s.areas(&bad, reach) {
-            let solved = s.solve_area(&area, radius, seconds);
+            let solved = s.solve_coast(&area, radius, seconds);
             smoothed |= solved && radius > 0;
         }
     }
@@ -176,11 +183,42 @@ impl Solver<'_> {
         out
     }
 
-    fn solve_area(&mut self, area: &[usize], radius: i32, seconds: f32) -> bool {
+    /// A long coast is drawn piece by piece: each one follows on from those already drawn, whose edge may change again.
+    fn solve_coast(&mut self, area: &[usize], radius: i32, seconds: f32) -> bool {
         let mut land: Vec<bool> = (0..self.map.len()).map(|i| self.is_land(i)).collect();
         if radius > 0 {
             smooth(&mut land, area, &self.keep, radius);
         }
+        let nothing = vec![false; self.map.len()];
+        if area.len() <= WHOLE {
+            return self.solve_area(area, &land, &nothing, seconds);
+        }
+        let mut open = nothing;
+        area.iter().for_each(|&i| open[i] = true);
+        let pieces: BTreeSet<(i32, i32)> = area.iter().map(|&i| (xy(i).1 / PIECE, xy(i).0 / PIECE)).collect();
+        let mut any = false;
+        for (py, px) in pieces {
+            let part = |margin: i32| -> Vec<usize> {
+                let inside = |v: i32, p: i32| (p * PIECE - margin..(p + 1) * PIECE + margin).contains(&v);
+                area.iter().copied().filter(|&i| inside(xy(i).0, px) && inside(xy(i).1, py)).collect()
+            };
+            let solved = [4, 8, 12].into_iter().any(|margin| {
+                let part = part(margin);
+                let mut rest = open.clone();
+                part.iter().for_each(|&i| rest[i] = false);
+                let solved = self.solve_area(&part, &land, &rest, seconds / 2.0);
+                if solved {
+                    open = rest;
+                }
+                solved
+            });
+            any |= solved;
+        }
+        any
+    }
+
+    /// `open`: cells that will be chosen later, which do not count yet
+    fn solve_area(&mut self, area: &[usize], land: &[bool], open: &[bool], seconds: f32) -> bool {
         // Signed distance to the outermost land tiles
         let shore: Vec<(i32, i32)> = (0..land.len()).filter(|&i| land[i] && around(i).any(|n| !land[n])).map(xy).collect();
         let distance = |i: usize| {
@@ -202,7 +240,7 @@ impl Solver<'_> {
         let wins: BTreeSet<usize> = area
             .iter()
             .flat_map(|&i| [i, i.wrapping_sub(1), i.wrapping_sub(SIZE), i.wrapping_sub(SIZE + 1)])
-            .filter(|&w| w < SIZE * (SIZE - 1) && w % SIZE < SIZE - 1 && cells(w).iter().any(|c| domain.contains_key(c)))
+            .filter(|&w| w < SIZE * (SIZE - 1) && w % SIZE < SIZE - 1 && cells(w).iter().any(|c| domain.contains_key(c)) && cells(w).iter().all(|&c| !open[c]))
             .collect();
         for &w in &wins {
             for c in cells(w) {
@@ -232,7 +270,9 @@ impl Solver<'_> {
         }
 
         let mut solver: cadical::Solver<cadical::Timeout> = cadical::Solver::new();
-        solver.set_callbacks(Some(cadical::Timeout::new(seconds)));
+        // The effort is counted in steps, so that every computer draws the same coast; the time is only a last resort.
+        solver.set_limit("conflicts", (seconds * STEPS) as i32).expect("a limit of the solver");
+        solver.set_callbacks(Some(cadical::Timeout::new(seconds * PATIENCE)));
         let mut next = 0;
         let mut new_lit = || {
             next += 1;
