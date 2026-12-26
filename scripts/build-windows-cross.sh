@@ -8,8 +8,8 @@ exe="target/$target/release/smk-editor.exe"
 # The C++ runtime of the SAT solver goes in the program: no DLL to ship.
 export CXXSTDLIB_x86_64_pc_windows_gnu=static=stdc++
 # CaDiCaL asks for the prefetch instruction through the 3DNow! header (a no-op where it is missing).
-export CXXFLAGS_x86_64_pc_windows_gnu=-m3dnow
-export RUSTFLAGS="-L native=$(dirname "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)") -C link-arg=-static"
+export CXXFLAGS_x86_64_pc_windows_gnu="-m3dnow ${CXXFLAGS:-}"
+export RUSTFLAGS="-L native=$(dirname "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)") -C link-arg=-static ${RUSTFLAGS:-}"
 cargo build --release --locked --target "$target"
 echo "Program: $PWD/$exe"
 x86_64-w64-mingw32-objdump -p "$exe" | sed -n 's/.*DLL Name: /  uses /p'

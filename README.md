@@ -17,6 +17,12 @@ It opens these ROMs (`.sfc` or `.smc`), which are not provided:
 
 The Japanese version, and ROMs saved by Epic Edit, are not supported.
 
+## Install
+
+Download the package of your system from the [releases](https://github.com/jpouderoux/smk-editor/releases), unpack it anywhere and start `smk-editor` (`smk-editor.exe`). The Linux one needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36...).
+
+To test the tracks in the editor, also download the package `snes9x2010-core` and put its library in the same folder.
+
 ## Use
 
 1. Open a ROM: `File > Open ROM`, or drop the file on the window.
@@ -140,6 +146,10 @@ For Windows, from Linux:
 `--smoke` opens the window once to check the program. The emulator core is built on Linux, for both systems, from the sources of [snes9x2010](https://github.com/libretro/snes9x2010). `build-linux.sh` does it when they are in `../snes9x2010`:
 
     scripts/build-core.sh linux|windows [folder]
+
+The packages of a release, for both systems, are made in `dist` from the last commit, in a container (Docker):
+
+    scripts/package.sh
 
 Rust 1.88 or later and a C++ compiler are needed (for CaDiCaL, which draws the coasts and the borders).
 
