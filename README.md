@@ -2,6 +2,10 @@
 
 Track and battle arena editor for Super Mario Kart, for Linux and Windows.
 
+![The editor: the path of the computer karts on Mario Circuit 1](docs/editor.png)
+
+![The test mode: a Grand Prix on the edited track](docs/test.png)
+
 It opens these ROMs (`.sfc` or `.smc`), which are not provided:
 
 | ROM | Tracks and arenas | Additional arena |
